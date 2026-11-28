@@ -1,0 +1,113 @@
+# =============================================================================
+# Scheduled VPS health check — feeds the panel's sync dashboard.
+#
+# A Cloudflare Worker cannot open raw TCP sockets, so the probing happens
+# here, on GitHub's network: pull the target IPs from the panel (lifecycle
+# token, IPs only — no credential ever leaves the panel), knock on each
+# public stack port, POST the results back. The panel merges them into its
+# `server_health` KV key and serves them at GET /api/vps/status.
+#
+# Secret hygiene: WORKFLOW_SHARED_TOKEN is a repo secret — GitHub masks it in
+# every log line automatically, and it is only ever sent as a header to the
+# panel, never echoed. Targets carry IPs and labels, nothing else.
+#
+# Public ports probed (loopback-only services are deliberately absent:
+# xray 10001-10021 and websockify 10080 bind 127.0.0.1 behind nginx):
+#   22 ssh · 80/81/8080 nginx · 443 stream SNI router · 222/777 stunnel→sshd
+#   8443 OpenVPN tcp · 7100 badvpn-udpgw sample (range 7100-7900)
+# =============================================================================
+name: VPS health check
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: pulse-health
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: Probe every VPS
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PANEL: https://pulse-tunnel-admin.auroratunnel.workers.dev
+      LIFECYCLE_TOKEN: ${{ secrets.WORKFLOW_SHARED_TOKEN }}
+      PORTS: '22 80 81 443 222 777 8080 8443 7100'
+      CRITICAL: '22 80 443 8080'
+    steps:
+      - name: Fetch targets from the panel
+        run: |
+          set -euo pipefail
+          if [ -z "$LIFECYCLE_TOKEN" ]; then
+            echo "::error::WORKFLOW_SHARED_TOKEN missing in repo secrets"
+            exit 1
+          fi
+          curl -sS -m 30 -H "X-Lifecycle-Token: $LIFECYCLE_TOKEN" \
+            "$PANEL/api/vps/targets" > /tmp/targets.json
+          jq -e '.ok == true' /tmp/targets.json >/dev/null
+          n=$(jq '.targets | length' /tmp/targets.json)
+          echo "targets: $n"
+          if [ "$n" -eq 0 ]; then echo "no targets — nothing to probe"; fi
+
+      - name: Probe every target from GitHub's network
+        run: |
+          set -euo pipefail
+          : > /tmp/results.ndjson
+          while IFS= read -r t; do
+            ip=$(printf '%s' "$t" | jq -r '.ip // empty')
+            [ -z "$ip" ] && continue
+            echo "probing $ip …"
+            ports_json='{'
+            first=1
+            up_count=0
+            rtt=0
+            for p in $PORTS; do
+              start=$(date +%s%N)
+              if timeout 3 bash -c "exec 3<>/dev/tcp/$ip/$p" 2>/dev/null; then
+                up=true
+                up_count=$((up_count + 1))
+                end=$(date +%s%N)
+                ms=$(( (end - start) / 1000000 ))
+                # RTT sample = the front door (443); fall back to first up port
+                if [ "$p" = "443" ] || [ "$rtt" -eq 0 ]; then rtt=$ms; fi
+              else
+                up=false
+                ms=0
+              fi
+              [ "$first" -eq 0 ] && ports_json="$ports_json,"
+              ports_json="$ports_json\"$p\":{\"up\":$up,\"ms\":$ms}"
+              first=0
+            done
+            ports_json="$ports_json}"
+            # A box answering at least two public ports is healthy; a single
+            # survivor (e.g. ssh alone with the stack dead) counts as down —
+            # the per-port detail in the dashboard shows exactly what failed.
+            if [ "$up_count" -ge 2 ]; then state=up; else state=down; fi
+            echo "  $ip -> $state ($up_count ports up, rtt ${rtt}ms)"
+            printf '{"ip":"%s","state":"%s","rtt_ms":%s,"ports":%s}\n' \
+              "$ip" "$state" "$rtt" "$ports_json" >> /tmp/results.ndjson
+          done < <(jq -c '.targets[]' /tmp/targets.json)
+
+      - name: Report results to the panel
+        run: |
+          set -euo pipefail
+          if [ ! -s /tmp/results.ndjson ]; then
+            echo "no results to report"
+            exit 0
+          fi
+          jq -s '{results: .}' /tmp/results.ndjson > /tmp/report.json
+          code=$(curl -sS -o /tmp/ingest.json -w '%{http_code}' -m 60 -X POST \
+            -H "X-Lifecycle-Token: $LIFECYCLE_TOKEN" \
+            -H 'Content-Type: application/json' \
+            --data-binary @/tmp/report.json \
+            "$PANEL/api/vps/health" || echo 000)
+          echo "health ingest -> HTTP $code"
+          cat /tmp/ingest.json 2>/dev/null || true
+          echo
+          case "$code" in
+            2*) echo "::notice::health results stored" ;;
+            *) echo "::warning::health ingest failed (HTTP $code)"; exit 1 ;;
+          esac
