@@ -167,7 +167,8 @@ jobs:
             if [ "$rc" -ne 255 ]; then exit "$rc"; fi
           fi
           if [ -n "${VPS_PASSWORD:-}" ]; then
-            exec SSHPASS="$VPS_PASSWORD" sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" "$@"
+            export SSHPASS="$VPS_PASSWORD"
+            exec sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" "$@"
           fi
           echo "::error::SSH key rejected by the box and no VPS_PASSWORD supplied — a brand-new VPS needs the root-password field (first install only)" >&2
           exit 1
@@ -184,7 +185,8 @@ jobs:
             if [ "$rc" -ne 255 ]; then exit "$rc"; fi
           fi
           if [ -n "${VPS_PASSWORD:-}" ]; then
-            exec SSHPASS="$VPS_PASSWORD" sshpass -e scp "${OPTS[@]}" "$@"
+            export SSHPASS="$VPS_PASSWORD"
+            exec sshpass -e scp "${OPTS[@]}" "$@"
           fi
           echo "::error::SSH key rejected by the box and no VPS_PASSWORD supplied — a brand-new VPS needs the root-password field (first install only)" >&2
           exit 1
