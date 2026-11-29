@@ -85,18 +85,39 @@ log "target $IP on ${PRETTY_NAME:-unknown} ($ARCH)"
 # Panel SSH key, delivered as /tmp/pulse_authorized_key by the workflow whenever
 # key auth is on. Authorizing it here is what makes every future install, reset
 # and uninstall password-free — the Actions runner then authenticates with its
-# own key instead of the root password. Idempotent: an already-present key is
-# left alone, and the (public) key file is cleaned up either way.
+# own key instead of the root password.
+#
+# Panel-exclusive access (admin rule): the key REPLACES root's authorized_keys
+# (every other key is removed) and root password login is switched off, so once
+# a box is installed from the panel NO other SSH client or terminal can get in.
+# The payload `tunnel` account keeps password auth — SSH payloads dial it — and
+# the provider console is out-of-band and untouched (the emergency path).
+# Skipped entirely when no key was delivered: a password-mode run must never
+# lock the box out of its own password.
 if [ -f /tmp/pulse_authorized_key ]; then
   mkdir -p /root/.ssh && chmod 700 /root/.ssh
-  touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys
-  if ! grep -qxF -f /tmp/pulse_authorized_key /root/.ssh/authorized_keys; then
-    cat /tmp/pulse_authorized_key >> /root/.ssh/authorized_keys
-    ok "panel SSH key authorized — password-free runs from now on"
-  else
-    ok "panel SSH key already authorized"
-  fi
+  install -m 600 -o root -g root /tmp/pulse_authorized_key /root/.ssh/authorized_keys
+  rm -f /home/*/.ssh/authorized_keys 2>/dev/null || true
   rm -f /tmp/pulse_authorized_key
+  ok "panel SSH key is the ONLY authorized key — every other key removed"
+  if [ -f /etc/ssh/sshd_config ]; then
+    mkdir -p /etc/ssh/sshd_config.d
+    # Debian/Ubuntu Include this drop-in near the top and sshd keeps the FIRST
+    # value it sees — prepend the Include when a stripped image lacks it so
+    # these directives always win.
+    grep -q 'sshd_config.d/\*.conf' /etc/ssh/sshd_config ||
+      sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+    printf '%s\n' \
+      'PermitRootLogin prohibit-password' \
+      'PubkeyAuthentication yes' \
+      'KbdInteractiveAuthentication no' > /etc/ssh/sshd_config.d/99-pulse-panel.conf
+    if /usr/sbin/sshd -t 2>/dev/null; then
+      systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+      ok "sshd locked: root accepts the panel key only — external terminals cannot log in"
+    else
+      warn "sshd config test failed — hardening written, reload skipped"
+    fi
+  fi
 fi
 
 export DEBIAN_FRONTEND=noninteractive
