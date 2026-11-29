@@ -240,7 +240,7 @@ jobs:
             # These ports only answer if OUR stack still holds them: a
             # successful install proved we bound them, so an open port here
             # means the uninstall left something behind.
-            for p in 80 81 443 8080 222 777 8443; do
+            for p in 80 81 443 8080 222 777 8443 1080; do
               if timeout 8 bash -c "exec 3<>/dev/tcp/$VPS_IP/$p" 2>/dev/null; then
                 echo "::error::tcp $p is still open after the uninstall"
                 exit 1
@@ -254,7 +254,7 @@ jobs:
 
           echo "Probing $VPS_IP from GitHub's network, not from the VPS itself:"
 
-          for p in 53 8080 80 443; do
+          for p in 53 8080 80 443 1080; do
             if timeout 8 bash -c "exec 3<>/dev/tcp/$VPS_IP/$p" 2>/dev/null; then
               echo "  tcp $p  OPEN"
             else

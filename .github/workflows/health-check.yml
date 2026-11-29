@@ -19,6 +19,9 @@
 # xray 10001-10021 and websockify 10080 bind 127.0.0.1 behind nginx):
 #   22 ssh · 80/81/8080 nginx · 443 stream SNI router · 222/777 stunnel→sshd
 #   8443 OpenVPN tcp · 7100 badvpn-udpgw sample (range 7100-7900)
+#   1080 xray SOCKS5 (userpass). WireGuard 51820/udp and Hysteria2 36712/udp
+#   are UDP-only and cannot be TCP-probed here — the installer's own verify
+#   section checks them at install time instead.
 # =============================================================================
 name: VPS health check
 
@@ -42,7 +45,7 @@ jobs:
     env:
       PANEL: https://pulse-tunnel-admin.auroratunnel.workers.dev
       LIFECYCLE_TOKEN: ${{ secrets.WORKFLOW_SHARED_TOKEN }}
-      PORTS: '22 80 81 443 222 777 8080 8443 7100'
+      PORTS: '22 80 81 443 222 777 8080 8443 7100 1080'
       CRITICAL: '22 80 443 8080'
     steps:
       - name: Fetch targets from the panel

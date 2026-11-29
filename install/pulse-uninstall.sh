@@ -91,6 +91,7 @@ log "stopping services"
 SVC=(
   xray ssh-ws stunnel4 nginx unbound
   openvpn-server@pulse openvpn-server@pulse1194
+  wg-quick@wg0 hysteria-server
 )
 # disable and stop are two separate calls, mirroring how the installer starts
 # them (enable, then restart). A combined `disable --now` proved NOT to stop
@@ -120,6 +121,7 @@ ok "services stopped and disabled, leftover daemons swept"
 log "removing unit files"
 rm -f /etc/systemd/system/xray.service \
       /etc/systemd/system/ssh-ws.service \
+      /etc/systemd/system/hysteria-server.service \
       /etc/systemd/system/badvpn-udpgw@.service
 systemctl daemon-reload
 ok "units removed, daemon reloaded"
@@ -195,6 +197,20 @@ rm -f /etc/openvpn/server/pulse.conf \
       /var/log/openvpn-pulse1194-status.log
 rm -rf /etc/openvpn/pulse-pki
 ok "openvpn configs, users and PKI removed"
+
+# --- wireguard + hysteria2 + tunnel credential -------------------------------
+# Same "no private material left behind" rule as the PKI above: wg keys,
+# the hysteria cert/key, its password config and the tunnel account go with
+# the box. The panel's WireGuard template is unaffected — it is generated
+# from constants, not from anything stored here.
+log "wireguard / hysteria2 / tunnel"
+rm -f /etc/wireguard/wg0.conf
+rm -f /usr/local/bin/hysteria
+rm -rf /etc/hysteria
+rm -f /etc/pulse/tunnel.pass
+rmdir /etc/pulse 2>/dev/null || true
+userdel -r tunnel >/dev/null 2>&1 || true
+ok "wireguard, hysteria2 and tunnel credential removed"
 
 # --- unbound -----------------------------------------------------------------
 log "dns"

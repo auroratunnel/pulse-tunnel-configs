@@ -49,6 +49,9 @@ Worker  ── repository_dispatch ──►  GitHub Actions  ── sshpass ─
 | 7100–7900 | badvpn-udpgw (9 instances) |
 | 8443 tcp / 1194 udp | OpenVPN |
 | 10001–10021 | Xray inbounds |
+| 1080 | Xray SOCKS5 — userpass auth, user `tunnel` (password printed at install) |
+| 51820 udp | WireGuard (wg0, 10.0.0.0/24 — the panel builds the client config) |
+| 36712 udp | Hysteria2 (self-signed TLS, auth = the tunnel password) |
 | 10080 | websockify (SSH over WS) |
 | 10443 | nginx TLS backend (loopback only) |
 

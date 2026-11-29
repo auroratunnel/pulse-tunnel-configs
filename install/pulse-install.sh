@@ -84,6 +84,26 @@ log "target $IP on ${PRETTY_NAME:-unknown} ($ARCH)"
 
 export DEBIAN_FRONTEND=noninteractive
 
+# --- tunnel credential (stable across re-runs) ------------------------------
+# One random password serves every credentialled service this installer adds:
+# the xray SOCKS5 inbound (1080), Hysteria2 auth (36712) and the optional
+# `tunnel` SSH account. Generated once and kept on disk so re-running the
+# installer never invalidates payloads already saved with it. Printed once in
+# the final banner — never written to the feed, the repo or any log line the
+# panel stores. Root's own password is never used for any of these.
+TUNNEL_PASS=""
+if [ -f /etc/pulse/tunnel.pass ]; then
+  TUNNEL_PASS="$(cat /etc/pulse/tunnel.pass 2>/dev/null || true)"
+fi
+if [ -z "$TUNNEL_PASS" ]; then
+  mkdir -p /etc/pulse
+  # openssl (not `tr </dev/urandom | head`) so the pipeline never trips
+  # `set -o pipefail` on SIGPIPE. Alnum only: safe inside JSON and YAML.
+  TUNNEL_PASS="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | cut -c1-24)"
+  printf '%s' "$TUNNEL_PASS" > /etc/pulse/tunnel.pass
+  chmod 600 /etc/pulse/tunnel.pass
+fi
+
 # --- 1. packages -----------------------------------------------------------
 log "1/11 packages"
 APT_PKGS=(
@@ -127,7 +147,7 @@ chown -R xray:xray /var/lib/xray 2>/dev/null || true
 ok "xray ready"
 
 # --- 3. xray config --------------------------------------------------------
-log "3/11 xray config (9 inbounds)"
+log "3/11 xray config (10 inbounds)"
 UUID="53bf28a5-a3f1-4f03-8d87-70b1b40e291a"
 TROJAN_PASS="15ec32096d7834d6bcadc48e8073a974"
 SS_PASS="73c76bbb056eeb85de5d7c21f1df8f4b"
@@ -162,7 +182,9 @@ cat > /usr/local/etc/xray/config.json <<XRAYEOF
       "settings": { "method": "$SS_METHOD", "password": "$SS_PASS", "network": "tcp,udp" } },
     { "tag": "ss-grpc",    "listen": "127.0.0.1", "port": 10014, "protocol": "shadowsocks",
       "settings": { "method": "$SS_METHOD", "password": "$SS_PASS", "network": "tcp,udp" },
-      "streamSettings": { "network": "grpc", "security": "none", "grpcSettings": { "serviceName": "ss" } } }
+      "streamSettings": { "network": "grpc", "security": "none", "grpcSettings": { "serviceName": "ss" } } },
+    { "tag": "socks5-in",  "listen": "0.0.0.0", "port": 1080, "protocol": "socks",
+      "settings": { "auth": "userpass", "accounts": [ { "user": "tunnel", "pass": "$TUNNEL_PASS" } ], "udp": true } }
   ],
   "outbounds": [
     { "protocol": "freedom", "tag": "direct" },
@@ -650,6 +672,8 @@ cat > /etc/iptables/rules.v4 <<RULES
 :OUTPUT ACCEPT [0:0]
 -A FORWARD -i tun+ -o $IFACE -j ACCEPT
 -A FORWARD -i $IFACE -o tun+ -j ACCEPT
+-A FORWARD -i wg0 -o $IFACE -j ACCEPT
+-A FORWARD -i $IFACE -o wg0 -j ACCEPT
 COMMIT
 *nat
 :PREROUTING ACCEPT [0:0]
@@ -658,6 +682,7 @@ COMMIT
 :POSTROUTING ACCEPT [0:0]
 -A POSTROUTING -s 10.8.0.0/24 -o $IFACE -j MASQUERADE
 -A POSTROUTING -s 10.8.1.0/24 -o $IFACE -j MASQUERADE
+-A POSTROUTING -s 10.0.0.0/24 -o $IFACE -j MASQUERADE
 COMMIT
 RULES
 iptables-restore < /etc/iptables/rules.v4 2>/dev/null || true
@@ -749,6 +774,108 @@ UNBOUND
   fi
 fi
 
+# --- extra: tunnel SSH account ----------------------------------------------
+# A dedicated login for SSH-tunnel payloads so they never carry root's
+# password. Same credential as the SOCKS5 / Hysteria2 services below.
+log "extra: tunnel SSH account"
+if ! id tunnel >/dev/null 2>&1; then
+  useradd -m -s /bin/bash tunnel || warn "could not create the tunnel user"
+fi
+echo "tunnel:${TUNNEL_PASS}" | chpasswd || warn "could not set the tunnel password"
+ok "ssh login available as user 'tunnel'"
+
+# --- extra: WireGuard (51820/udp) --------------------------------------------
+# The client keypair is FIXED — generated once and shipped in both halves:
+# this wg0.conf (server half) and the panel's client-config template. That is
+# what makes WireGuard payloads copy-free: the panel builds a complete
+# wg.conf for the picked box at join time, no paste, no extra API call.
+# Trust model matches the feed's other tunnel credentials (uuid, sshPass).
+log "extra: wireguard (wg0 on 51820/udp)"
+WG_SERVER_PRIV="yCyglpigWjSBVMgESK8QMDu9TghO0ex7fZFHXNGFln4="
+WG_CLIENT_PUB="PH1sTglh9HNOaZI7s+WA/LrZU73UsucDVXoV2Lm/MGE="
+if ! command -v wg >/dev/null 2>&1; then
+  apt-get install -y -qq wireguard-tools >/dev/null 2>&1 \
+    || apt-get install -y -qq wireguard-tools || die "wireguard-tools install failed"
+fi
+mkdir -p /etc/wireguard
+cat > /etc/wireguard/wg0.conf <<WGEOF
+[Interface]
+PrivateKey = ${WG_SERVER_PRIV}
+Address = 10.0.0.1/24
+ListenPort = 51820
+PostUp = iptables -A FORWARD -i wg0 -j ACCEPT; iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -o ${IFACE} -j MASQUERADE
+PostDown = iptables -D FORWARD -i wg0 -j ACCEPT; iptables -t nat -D POSTROUTING -s 10.0.0.0/24 -o ${IFACE} -j MASQUERADE
+
+[Peer]
+# The phone — AllowedIPs pins this peer to 10.0.0.2, the address
+# WireGuardEngine.kt hardcodes onto the app's TUN interface.
+PublicKey = ${WG_CLIENT_PUB}
+AllowedIPs = 10.0.0.2/32
+WGEOF
+chmod 600 /etc/wireguard/wg0.conf
+systemctl enable wg-quick@wg0 >/dev/null 2>&1 || true
+systemctl restart wg-quick@wg0 >/dev/null 2>&1 || warn "wg-quick@wg0 did not start"
+if systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
+  ok "wireguard wg0 up — endpoint ${IP}:51820/udp"
+else
+  warn "wg-quick@wg0 not active — 51820 will report MISSING below"
+fi
+
+# --- extra: Hysteria2 (36712/udp) --------------------------------------------
+# QUIC/UDP protocol for the app's UDP family. TLS uses a self-signed cert on
+# purpose: the app's client sends insecure=true when no SNI is set, so no
+# cert ever needs to leave the box. Auth = the tunnel credential above.
+log "extra: hysteria2 (36712/udp)"
+if [ ! -x /usr/local/bin/hysteria ]; then
+  curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 \
+    -o /usr/local/bin/hysteria \
+    "https://github.com/apernet/hysteria/releases/download/app/v2.6.1/hysteria-linux-${ARCH}" \
+    && chmod 755 /usr/local/bin/hysteria \
+    || warn "hysteria download failed — UDP family will not work on this box"
+fi
+if [ -x /usr/local/bin/hysteria ]; then
+  mkdir -p /etc/hysteria
+  if [ ! -f /etc/hysteria/server.key ]; then
+    openssl req -x509 -newkey rsa:2048 -nodes \
+      -keyout /etc/hysteria/server.key -out /etc/hysteria/server.crt \
+      -days 3650 -subj "/CN=pulse-hysteria" \
+      -addext "subjectAltName=IP:${IP}" >/dev/null 2>&1 || warn "hysteria cert"
+  fi
+  cat > /etc/hysteria/config.yaml <<HYEOF
+listen: :36712
+tls:
+  cert: /etc/hysteria/server.crt
+  key: /etc/hysteria/server.key
+auth:
+  type: password
+  password: ${TUNNEL_PASS}
+HYEOF
+  chmod 600 /etc/hysteria/config.yaml
+  cat > /etc/systemd/system/hysteria-server.service <<'HYUNIT'
+[Unit]
+Description=Hysteria2 server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hysteria server --config /etc/hysteria/config.yaml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+HYUNIT
+  systemctl daemon-reload
+  systemctl enable hysteria-server >/dev/null 2>&1 || true
+  systemctl restart hysteria-server >/dev/null 2>&1 || warn "hysteria-server did not start"
+  if systemctl is-active --quiet hysteria-server 2>/dev/null; then
+    ok "hysteria2 up — endpoint ${IP}:36712/udp"
+  else
+    warn "hysteria-server not active — 36712 will report MISSING below"
+  fi
+fi
+
 # --- verify ----------------------------------------------------------------
 if [ "$SKIP_VERIFY" = "1" ]; then
   log "install finished (--skip-verify)"
@@ -779,6 +906,11 @@ check_tcp 7100 "badvpn"; check_tcp 7200 "badvpn"; check_tcp 7300 "badvpn"
 check_tcp 7400 "badvpn"; check_tcp 7500 "badvpn"; check_tcp 7600 "badvpn"
 check_tcp 7700 "badvpn"; check_tcp 7800 "badvpn"; check_tcp 7900 "badvpn"
 check_udp 1194 "OpenVPN udp"
+check_tcp 1080 "SOCKS5 (xray userpass)"
+check_udp 51820 "WireGuard"
+if [ -x /usr/local/bin/hysteria ]; then
+  check_udp 36712 "Hysteria2"
+fi
 for p in 10001 10002 10003 10004 10011 10012 10013 10014 10021; do
   check_tcp "$p" "xray inbound"
 done
@@ -804,5 +936,11 @@ for u in nginx stunnel4 xray ssh-ws openvpn-server@pulse openvpn-server@pulse119
   printf '  %-34s %s\n' "$u" "$(systemctl is-active "$u" 2>&1)"
 done
 printf '  %-34s %s\n' "badvpn instances" "$(systemctl is-active badvpn-udpgw@7100 2>&1)"
+
+echo
+log "tunnel credential (store it with the box — needed for SOCKS5 / Hysteria2 payloads):"
+printf '  ssh + socks user : tunnel\n'
+printf '  password         : %s\n' "$TUNNEL_PASS"
+printf '  (xray SOCKS5 :1080 · Hysteria2 :36712 · sshd — never the root password)\n'
 
 exit "$FAIL"
