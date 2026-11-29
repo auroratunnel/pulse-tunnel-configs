@@ -82,6 +82,23 @@ if [ ! -f /etc/os-release ]; then die "not a Debian/Ubuntu system"; fi
 . /etc/os-release
 log "target $IP on ${PRETTY_NAME:-unknown} ($ARCH)"
 
+# Panel SSH key, delivered as /tmp/pulse_authorized_key by the workflow whenever
+# key auth is on. Authorizing it here is what makes every future install, reset
+# and uninstall password-free — the Actions runner then authenticates with its
+# own key instead of the root password. Idempotent: an already-present key is
+# left alone, and the (public) key file is cleaned up either way.
+if [ -f /tmp/pulse_authorized_key ]; then
+  mkdir -p /root/.ssh && chmod 700 /root/.ssh
+  touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys
+  if ! grep -qxF -f /tmp/pulse_authorized_key /root/.ssh/authorized_keys; then
+    cat /tmp/pulse_authorized_key >> /root/.ssh/authorized_keys
+    ok "panel SSH key authorized — password-free runs from now on"
+  else
+    ok "panel SSH key already authorized"
+  fi
+  rm -f /tmp/pulse_authorized_key
+fi
+
 export DEBIAN_FRONTEND=noninteractive
 
 # --- tunnel credential (stable across re-runs) ------------------------------

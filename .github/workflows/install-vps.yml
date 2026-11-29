@@ -42,8 +42,8 @@ on:
         required: true
         type: string
       vps_password:
-        description: "VPS root password"
-        required: true
+        description: "VPS root password (optional — used only when the box does not yet trust the VPS_SSH_KEY key)"
+        required: false
         type: string
       pki_b64:
         description: "base64 tar.gz of the shared OpenVPN CA (optional)"
@@ -93,8 +93,9 @@ jobs:
             echo "::add-mask::$PW"
             echo "root password registered for masking"
           else
-            echo "::error::vps_password missing from the event payload"
-            exit 1
+            # Not an error: with the VPS_SSH_KEY repo secret the runner
+            # authenticates with its own key and no password travels at all.
+            echo "no root password supplied (key-auth mode)"
           fi
           if [ -n "$PKI" ]; then
             # The CA bundle carries server.key (a private key) — mask it too.
@@ -107,10 +108,16 @@ jobs:
       - name: Validate inputs
         env:
           VPS_PASSWORD_PRESENT: ${{ (github.event.client_payload.vps_password || github.event.inputs.vps_password) && 'yes' || 'no' }}
+          SSH_KEY_PRESENT: ${{ secrets.VPS_SSH_KEY && 'yes' || 'no' }}
         run: |
           set -euo pipefail
           if [ -z "$VPS_IP" ]; then echo "::error::vps_ip is missing"; exit 1; fi
-          if [ "$VPS_PASSWORD_PRESENT" != "yes" ]; then echo "::error::vps_password is missing"; exit 1; fi
+          # Either credential is enough: the repo SSH key (password-free mode)
+          # or the one-time root password (bootstrap of a box that has no key).
+          if [ "$VPS_PASSWORD_PRESENT" != "yes" ] && [ "$SSH_KEY_PRESENT" != "yes" ]; then
+            echo "::error::need either vps_password or the VPS_SSH_KEY repo secret"
+            exit 1
+          fi
           # IPv4 sanity — the installer also uses it for the TLS certificate SAN
           if ! printf '%s' "$VPS_IP" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
             echo "::error::vps_ip is not an IPv4 address"; exit 1
@@ -125,6 +132,55 @@ jobs:
       - name: Checkout installer
         uses: actions/checkout@v4
 
+      # Key auth: write the runner's own key (repo secret VPS_SSH_KEY) to disk,
+      # derive its public half for the box, and install two transport shims.
+      # Every ssh/scp below goes through px_ssh / px_scp, which prefer the key
+      # and fall back to sshpass+password — so a box that already trusts the
+      # key runs completely password-free, while a brand-new box still works
+      # with the one-time root password.
+      - name: Prepare SSH key auth
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          if [ -n "$VPS_SSH_KEY" ]; then
+            printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/pulse_key
+            chmod 600 ~/.ssh/pulse_key
+            ssh-keygen -y -f ~/.ssh/pulse_key > ~/.ssh/pulse_authorized_key
+            echo "Actions SSH key ready (password-free mode available)"
+          else
+            echo "no VPS_SSH_KEY secret — password mode (sshpass)"
+          fi
+          sudo tee /usr/local/bin/px_ssh >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o LogLevel=ERROR)
+          if [ -s "$HOME/.ssh/pulse_key" ]; then
+            exec ssh -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes "${OPTS[@]}" "root@${VPS_IP}" "$@"
+          fi
+          if [ -z "${VPS_PASSWORD:-}" ]; then
+            echo "::error::no SSH key on the runner and no VPS_PASSWORD supplied" >&2
+            exit 1
+          fi
+          exec SSHPASS="$VPS_PASSWORD" sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" "$@"
+          EOF
+          sudo tee /usr/local/bin/px_scp >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o LogLevel=ERROR)
+          if [ -s "$HOME/.ssh/pulse_key" ]; then
+            exec scp -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes "${OPTS[@]}" "$@"
+          fi
+          if [ -z "${VPS_PASSWORD:-}" ]; then
+            echo "::error::no SSH key on the runner and no VPS_PASSWORD supplied" >&2
+            exit 1
+          fi
+          exec SSHPASS="$VPS_PASSWORD" sshpass -e scp "${OPTS[@]}" "$@"
+          EOF
+          sudo chmod 755 /usr/local/bin/px_ssh /usr/local/bin/px_scp
+          echo "transport shims installed (px_ssh / px_scp)"
+
       - name: Install sshpass
         run: |
           set -euo pipefail
@@ -137,7 +193,6 @@ jobs:
           # dump below renders these as ***.
           VPS_PASSWORD: ${{ github.event.client_payload.vps_password || github.event.inputs.vps_password }}
           PKI_B64: ${{ github.event.client_payload.pki_b64 || github.event.inputs.pki_b64 }}
-          SSH_OPTS: -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o LogLevel=ERROR
         run: |
           set -euo pipefail
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
@@ -145,18 +200,22 @@ jobs:
           # accept the host key without prompting (runner is ephemeral)
           ssh-keyscan -H "$VPS_IP" >> ~/.ssh/known_hosts 2>/dev/null || true
 
-          # shellcheck disable=SC2086
-          SSHPASS="$VPS_PASSWORD" sshpass -e scp $SSH_OPTS \
-            install/pulse-install.sh install/pulse-uninstall.sh "root@${VPS_IP}:/tmp/"
+          # The public key rides along when key auth is on: the installer
+          # appends it to /root/.ssh/authorized_keys (idempotent), which is
+          # what makes every later install/reset/uninstall password-free.
+          EXTRA=()
+          if [ -s "$HOME/.ssh/pulse_authorized_key" ]; then
+            EXTRA+=("$HOME/.ssh/pulse_authorized_key")
+          fi
+          px_scp install/pulse-install.sh install/pulse-uninstall.sh \
+            "${EXTRA[@]}" "root@${VPS_IP}:/tmp/"
 
           # The shared OpenVPN CA, if the panel supplied one: reusing it is what
           # keeps the already-shipped client profiles verifying against the new
           # server. Without it a fresh CA is generated and repoint must re-embed.
           if [ -n "$PKI_B64" ]; then
             printf '%s' "$PKI_B64" | base64 -d > /tmp/pulse-pki.tgz
-            # shellcheck disable=SC2086
-            SSHPASS="$VPS_PASSWORD" sshpass -e scp $SSH_OPTS \
-              /tmp/pulse-pki.tgz "root@${VPS_IP}:/tmp/pulse-pki.tgz"
+            px_scp /tmp/pulse-pki.tgz "root@${VPS_IP}:/tmp/pulse-pki.tgz"
             rm -f /tmp/pulse-pki.tgz
             echo "OpenVPN CA payload delivered"
           fi
@@ -166,14 +225,13 @@ jobs:
         env:
           VPS_PASSWORD: ${{ github.event.client_payload.vps_password || github.event.inputs.vps_password }}
           PKI_B64: ${{ github.event.client_payload.pki_b64 || github.event.inputs.pki_b64 }}
-          SSH_OPTS: -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o LogLevel=ERROR
         run: |
           set -euo pipefail
           PKI_ARG=""
           if [ -n "$PKI_B64" ]; then
             # read it back off the VPS rather than echoing the local copy, and
             # keep it out of `set -x`-style output by never printing it
-            PKI_B64_REMOTE="$(SSHPASS="$VPS_PASSWORD" sshpass -e ssh $SSH_OPTS "root@${VPS_IP}" \
+            PKI_B64_REMOTE="$(px_ssh \
               'base64 -w0 /tmp/pulse-pki.tgz' 2>/dev/null || true)"
             if [ -n "$PKI_B64_REMOTE" ]; then
               PKI_ARG="--pki-b64 ${PKI_B64_REMOTE}"
@@ -184,14 +242,12 @@ jobs:
           # job halfway; we then poll its log to completion. The script path
           # follows ACTION (pulse-install.sh / pulse-uninstall.sh); the poll and
           # result patterns accept either mode's verdict pair.
-          # shellcheck disable=SC2086
-          SSHPASS="$VPS_PASSWORD" sshpass -e ssh $SSH_OPTS "root@${VPS_IP}" \
+          px_ssh \
             "rm -f /tmp/pulse-${ACTION}.log; nohup bash /tmp/pulse-${ACTION}.sh --ip ${VPS_IP} ${PKI_ARG} >/tmp/pulse-${ACTION}.log 2>&1 & echo LAUNCHED"
 
           for i in $(seq 1 150); do
             sleep 10
-            # shellcheck disable=SC2086
-            STATE=$(SSHPASS="$VPS_PASSWORD" sshpass -e ssh $SSH_OPTS "root@${VPS_IP}" \
+            STATE=$(px_ssh \
               "grep -qE 'ALL PORTS ACTIVE|SOME PORTS MISSING|PULSE UNINSTALLED|UNINSTALL INCOMPLETE' /tmp/pulse-${ACTION}.log 2>/dev/null && echo DONE || echo RUNNING" \
               2>/dev/null || echo SSH_BLIP)
             echo "poll $i: $STATE"
@@ -199,14 +255,12 @@ jobs:
           done
 
           echo "=== ${ACTION} log ==="
-          # shellcheck disable=SC2086
-          SSHPASS="$VPS_PASSWORD" sshpass -e ssh $SSH_OPTS "root@${VPS_IP}" \
-            "cat /tmp/pulse-${ACTION}.log" 2>/dev/null || true
+          px_ssh "cat /tmp/pulse-${ACTION}.log" 2>/dev/null || true
 
           echo "=== result ==="
-          # shellcheck disable=SC2086
-          RESULT=$(SSHPASS="$VPS_PASSWORD" sshpass -e ssh $SSH_OPTS "root@${VPS_IP}" \
-            "grep -cE 'ALL PORTS ACTIVE|PULSE UNINSTALLED' /tmp/pulse-${ACTION}.log 2>/dev/null || true" 2>/dev/null || echo 0)
+          RESULT=$(px_ssh \
+            "grep -cE 'ALL PORTS ACTIVE|PULSE UNINSTALLED' /tmp/pulse-${ACTION}.log 2>/dev/null || true" \
+            2>/dev/null || echo 0)
           if [ "${RESULT:-0}" -ge 1 ]; then
             echo "::notice::${ACTION} complete on $VPS_IP"
           else
