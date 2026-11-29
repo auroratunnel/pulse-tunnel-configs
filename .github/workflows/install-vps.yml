@@ -156,40 +156,60 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o LogLevel=ERROR)
-          # Key first (fast, password-free). A brand-new VPS doesn't know the
-          # key yet — ssh exits 255 when SSH ITSELF failed (auth/connection),
-          # so fall through to the supplied root password in that case only.
-          # Any other code is the remote command's own status: pass it through
+          # Key first (fast, password-free), then the supplied root password —
+          # a brand-new VPS doesn't know the key yet. Exit 255 = SSH ITSELF
+          # failed (auth/connection): try the next transport, then retry — a
+          # transient RST mid-handshake would otherwise kill the whole run.
+          # Any other code is the REMOTE COMMAND's own status: pass through
           # untouched, never re-run a command that legitimately failed.
-          if [ -s "$HOME/.ssh/pulse_key" ]; then
-            rc=0
-            ssh -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "root@${VPS_IP}" "$@" || rc=$?
-            if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+          if [ ! -s "$HOME/.ssh/pulse_key" ] && [ -z "${VPS_PASSWORD:-}" ]; then
+            echo "::error::no SSH key on the runner and no VPS_PASSWORD supplied" >&2
+            exit 1
           fi
-          if [ -n "${VPS_PASSWORD:-}" ]; then
-            export SSHPASS="$VPS_PASSWORD"
-            exec sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" "$@"
-          fi
-          echo "::error::SSH key rejected by the box and no VPS_PASSWORD supplied — a brand-new VPS needs the root-password field (first install only)" >&2
-          exit 1
+          rc=255
+          for attempt in 1 2 3; do
+            if [ -s "$HOME/.ssh/pulse_key" ]; then
+              rc=0
+              ssh -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "root@${VPS_IP}" "$@" || rc=$?
+              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+            fi
+            if [ -n "${VPS_PASSWORD:-}" ]; then
+              rc=0
+              SSHPASS="$VPS_PASSWORD" sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" "$@" || rc=$?
+              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 6; fi
+          done
+          echo "::error::SSH to ${VPS_IP} failed after 3 attempts (key + password), last exit ${rc}" >&2
+          exit "$rc"
           EOF
           sudo tee /usr/local/bin/px_scp >/dev/null <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
           OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o LogLevel=ERROR)
           # Same rule as px_ssh: key first, root password when SSH itself
-          # failed (255) — that's the fresh-box case.
-          if [ -s "$HOME/.ssh/pulse_key" ]; then
-            rc=0
-            scp -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "$@" || rc=$?
-            if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+          # failed (255) — that's the fresh-box case — and retry connection
+          # failures 3 times so a transient RST can't kill the run.
+          if [ ! -s "$HOME/.ssh/pulse_key" ] && [ -z "${VPS_PASSWORD:-}" ]; then
+            echo "::error::no SSH key on the runner and no VPS_PASSWORD supplied" >&2
+            exit 1
           fi
-          if [ -n "${VPS_PASSWORD:-}" ]; then
-            export SSHPASS="$VPS_PASSWORD"
-            exec sshpass -e scp "${OPTS[@]}" "$@"
-          fi
-          echo "::error::SSH key rejected by the box and no VPS_PASSWORD supplied — a brand-new VPS needs the root-password field (first install only)" >&2
-          exit 1
+          rc=255
+          for attempt in 1 2 3; do
+            if [ -s "$HOME/.ssh/pulse_key" ]; then
+              rc=0
+              scp -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "$@" || rc=$?
+              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+            fi
+            if [ -n "${VPS_PASSWORD:-}" ]; then
+              rc=0
+              SSHPASS="$VPS_PASSWORD" sshpass -e scp "${OPTS[@]}" "$@" || rc=$?
+              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 6; fi
+          done
+          echo "::error::scp to ${VPS_IP} failed after 3 attempts (key + password), last exit ${rc}" >&2
+          exit "$rc"
           EOF
           sudo chmod 755 /usr/local/bin/px_ssh /usr/local/bin/px_scp
           echo "transport shims installed (px_ssh / px_scp)"
