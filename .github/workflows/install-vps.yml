@@ -156,27 +156,38 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o LogLevel=ERROR)
+          # Key first (fast, password-free). A brand-new VPS doesn't know the
+          # key yet — ssh exits 255 when SSH ITSELF failed (auth/connection),
+          # so fall through to the supplied root password in that case only.
+          # Any other code is the remote command's own status: pass it through
+          # untouched, never re-run a command that legitimately failed.
           if [ -s "$HOME/.ssh/pulse_key" ]; then
-            exec ssh -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes "${OPTS[@]}" "root@${VPS_IP}" "$@"
+            rc=0
+            ssh -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "root@${VPS_IP}" "$@" || rc=$?
+            if [ "$rc" -ne 255 ]; then exit "$rc"; fi
           fi
-          if [ -z "${VPS_PASSWORD:-}" ]; then
-            echo "::error::no SSH key on the runner and no VPS_PASSWORD supplied" >&2
-            exit 1
+          if [ -n "${VPS_PASSWORD:-}" ]; then
+            exec SSHPASS="$VPS_PASSWORD" sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" "$@"
           fi
-          exec SSHPASS="$VPS_PASSWORD" sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" "$@"
+          echo "::error::SSH key rejected by the box and no VPS_PASSWORD supplied — a brand-new VPS needs the root-password field (first install only)" >&2
+          exit 1
           EOF
           sudo tee /usr/local/bin/px_scp >/dev/null <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
           OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o LogLevel=ERROR)
+          # Same rule as px_ssh: key first, root password when SSH itself
+          # failed (255) — that's the fresh-box case.
           if [ -s "$HOME/.ssh/pulse_key" ]; then
-            exec scp -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes "${OPTS[@]}" "$@"
+            rc=0
+            scp -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "$@" || rc=$?
+            if [ "$rc" -ne 255 ]; then exit "$rc"; fi
           fi
-          if [ -z "${VPS_PASSWORD:-}" ]; then
-            echo "::error::no SSH key on the runner and no VPS_PASSWORD supplied" >&2
-            exit 1
+          if [ -n "${VPS_PASSWORD:-}" ]; then
+            exec SSHPASS="$VPS_PASSWORD" sshpass -e scp "${OPTS[@]}" "$@"
           fi
-          exec SSHPASS="$VPS_PASSWORD" sshpass -e scp "${OPTS[@]}" "$@"
+          echo "::error::SSH key rejected by the box and no VPS_PASSWORD supplied — a brand-new VPS needs the root-password field (first install only)" >&2
+          exit 1
           EOF
           sudo chmod 755 /usr/local/bin/px_ssh /usr/local/bin/px_scp
           echo "transport shims installed (px_ssh / px_scp)"
