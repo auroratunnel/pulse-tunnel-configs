@@ -7,6 +7,10 @@
 # public stack port, POST the results back. The panel merges them into its
 # `server_health` KV key and serves them at GET /api/vps/status.
 #
+# Besides the 5-minute cron, an install run triggers a probe immediately on
+# completion — a freshly installed box flips Unprobed → Online within
+# seconds instead of waiting for the next cron tick.
+#
 # Secret hygiene: WORKFLOW_SHARED_TOKEN is a repo secret — GitHub masks it in
 # every log line automatically, and it is only ever sent as a header to the
 # panel, never echoed. Targets carry IPs and labels, nothing else.
@@ -22,6 +26,9 @@ on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+  workflow_run:
+    workflows: ["Install Pulse Stack on VPS"]
+    types: [completed]
 
 concurrency:
   group: pulse-health
