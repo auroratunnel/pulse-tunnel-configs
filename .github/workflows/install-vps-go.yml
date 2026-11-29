@@ -1,0 +1,380 @@
+# =============================================================================
+# Install the full Pulse Tunnel stack on a VPS — GOLANG edition.
+#
+# Triggered by the admin panel's "Golang Install" menu via repository_dispatch:
+#   POST /repos/{owner}/{repo}/dispatches
+#   { "event_type": "install-vps-go",
+#     "client_payload": { "vps_ip", "vps_password", "pki_b64" } }
+#
+# This is the SEPARATE path next to install-vps.yml (the classic bash
+# installer). It builds install/pulse-go — a faithful Go port of
+# pulse-install.sh — and runs the resulting static binary on the VPS. Same
+# SSH transport, same panel reporting, same verdict contract
+# (ALL PORTS ACTIVE / SOME PORTS MISSING in /tmp/pulse-go.log); the classic
+# workflow and script are not touched by this file at all.
+#
+# ── Why the first step is "Mask credentials" ──────────────────────────────────
+# GitHub prints an `env:` group at the start of EVERY step. Any secret sitting
+# in `env:` is therefore written to the log verbatim for every step that runs
+# BEFORE ::add-mask:: registers it. So this step runs FIRST, has NO `env:`
+# block at all, and reads the values out of $GITHUB_EVENT_PATH with jq.
+# Later steps declare the secrets in their own step-level `env:` — by then
+# they are registered, so the same dump renders them as `***`.
+# =============================================================================
+name: Install Pulse Stack on VPS (Golang)
+
+# Embed the target IP in the run title so the panel can map a run back to the
+# server row that launched it. Top-level `run-name:` accepts expressions —
+# unlike `run:` shell blocks, where GitHub rejects the expression opener.
+run-name: "Golang Install on VPS — ${{ github.event.client_payload.vps_ip || github.event.inputs.vps_ip }}"
+
+on:
+  repository_dispatch:
+    types: [install-vps-go]
+  workflow_dispatch:
+    inputs:
+      vps_ip:
+        description: "VPS public IP"
+        required: true
+        type: string
+      vps_password:
+        description: "VPS root password (optional — used only when the box does not yet trust the VPS_SSH_KEY key)"
+        required: false
+        type: string
+      pki_b64:
+        description: "base64 tar.gz of the shared OpenVPN CA (optional)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: pulse-install-go
+  cancel-in-progress: false
+
+jobs:
+  install:
+    name: "Golang install on VPS"
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    # Only the non-secret target IP lives at job level. The password and the
+    # PKI are deliberately NOT here — see the header comment.
+    env:
+      VPS_IP: ${{ github.event.client_payload.vps_ip || github.event.inputs.vps_ip }}
+
+    steps:
+      # MUST stay first, and MUST stay free of any `env:` block.
+      - name: Mask credentials
+        run: |
+          set -euo pipefail
+          # jq reads the raw event payload. Writing the values as a GitHub
+          # expression instead would interpolate them into the script body,
+          # which GitHub also prints — so the event file is the only
+          # leak-free source. (Never put an empty expression in here either:
+          # GitHub scans run: blocks for the expression opener and rejects the
+          # whole workflow file if it finds nothing between the braces.)
+          PW=$(jq -r '.client_payload.vps_password // .inputs.vps_password // empty' "$GITHUB_EVENT_PATH")
+          PKI=$(jq -r '.client_payload.pki_b64 // .inputs.pki_b64 // empty' "$GITHUB_EVENT_PATH")
+          if [ -n "$PW" ]; then
+            echo "::add-mask::$PW"
+            echo "root password registered for masking"
+          else
+            # Not an error: with the VPS_SSH_KEY repo secret the runner
+            # authenticates with its own key and no password travels at all.
+            echo "no root password supplied (key-auth mode)"
+          fi
+          if [ -n "$PKI" ]; then
+            # The CA bundle carries server.key (a private key) — mask it too.
+            echo "::add-mask::$PKI"
+            echo "OpenVPN CA registered for masking"
+          else
+            echo "no OpenVPN CA supplied (a fresh one will be generated)"
+          fi
+
+      - name: Validate inputs
+        env:
+          VPS_PASSWORD_PRESENT: ${{ (github.event.client_payload.vps_password || github.event.inputs.vps_password) && 'yes' || 'no' }}
+          SSH_KEY_PRESENT: ${{ secrets.VPS_SSH_KEY && 'yes' || 'no' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VPS_IP" ]; then echo "::error::vps_ip is missing"; exit 1; fi
+          # Either credential is enough: the repo SSH key (password-free mode)
+          # or the one-time root password (bootstrap of a box that has no key).
+          if [ "$VPS_PASSWORD_PRESENT" != "yes" ] && [ "$SSH_KEY_PRESENT" != "yes" ]; then
+            echo "::error::need either vps_password or the VPS_SSH_KEY repo secret"
+            exit 1
+          fi
+          # IPv4 sanity — the installer also uses it for the TLS certificate SAN
+          if ! printf '%s' "$VPS_IP" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+            echo "::error::vps_ip is not an IPv4 address"; exit 1
+          fi
+          echo "Target: $VPS_IP — Golang install"
+
+      - name: Checkout installer
+        uses: actions/checkout@v4
+
+      # Key auth: write the runner's own key (repo secret VPS_SSH_KEY) to disk,
+      # derive its public half for the box, and install two transport shims.
+      # Every ssh/scp below goes through px_ssh / px_scp, which prefer the key
+      # and fall back to sshpass+password — so a box that already trusts the
+      # key runs completely password-free, while a brand-new box still works
+      # with the one-time root password. Same shims as install-vps.yml
+      # (copied, not shared — this workflow must not depend on the classic
+      # one): key first, password only when SSH itself failed (exit 255),
+      # 3 attempts with a6s pause so a transient RST cannot kill the run.
+      - name: Prepare SSH key auth
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          if [ -n "$VPS_SSH_KEY" ]; then
+            printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/pulse_key
+            chmod 600 ~/.ssh/pulse_key
+            ssh-keygen -y -f ~/.ssh/pulse_key > ~/.ssh/pulse_authorized_key
+            echo "Actions SSH key ready (password-free mode available)"
+          else
+            echo "no VPS_SSH_KEY secret — password mode (sshpass)"
+          fi
+          sudo tee /usr/local/bin/px_ssh >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o LogLevel=ERROR)
+          # Key first (fast, password-free), then the supplied root password —
+          # a brand-new VPS doesn't know the key yet. Exit 255 = SSH ITSELF
+          # failed (auth/connection): try the next transport, then retry — a
+          # transient RST mid-handshake would otherwise kill the whole run.
+          # Any other code is the REMOTE COMMAND's own status: pass through
+          # untouched, never re-run a command that legitimately failed.
+          if [ ! -s "$HOME/.ssh/pulse_key" ] && [ -z "${VPS_PASSWORD:-}" ]; then
+            echo "::error::no SSH key on the runner and no VPS_PASSWORD supplied" >&2
+            exit 1
+          fi
+          rc=255
+          for attempt in 1 2 3; do
+            if [ -s "$HOME/.ssh/pulse_key" ]; then
+              rc=0
+              ssh -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "root@${VPS_IP}" "$@" || rc=$?
+              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+            fi
+            if [ -n "${VPS_PASSWORD:-}" ]; then
+              rc=0
+              SSHPASS="$VPS_PASSWORD" sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" "$@" || rc=$?
+              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 6; fi
+          done
+          echo "::error::SSH to ${VPS_IP} failed after 3 attempts (key + password), last exit ${rc}" >&2
+          exit "$rc"
+          EOF
+          sudo tee /usr/local/bin/px_scp >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o LogLevel=ERROR)
+          # Same rule as px_ssh: key first, root password when SSH itself
+          # failed (255) — that's the fresh-box case — and retry connection
+          # failures 3 times so a transient RST can't kill the run.
+          if [ ! -s "$HOME/.ssh/pulse_key" ] && [ -z "${VPS_PASSWORD:-}" ]; then
+            echo "::error::no SSH key on the runner and no VPS_PASSWORD supplied" >&2
+            exit 1
+          fi
+          rc=255
+          for attempt in 1 2 3; do
+            if [ -s "$HOME/.ssh/pulse_key" ]; then
+              rc=0
+              scp -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "$@" || rc=$?
+              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+            fi
+            if [ -n "${VPS_PASSWORD:-}" ]; then
+              rc=0
+              SSHPASS="$VPS_PASSWORD" sshpass -e scp "${OPTS[@]}" "$@" || rc=$?
+              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 6; fi
+          done
+          echo "::error::scp to ${VPS_IP} failed after 3 attempts (key + password), last exit ${rc}" >&2
+          exit "$rc"
+          EOF
+          sudo chmod 755 /usr/local/bin/px_ssh /usr/local/bin/px_scp
+          echo "transport shims installed (px_ssh / px_scp)"
+
+      - name: Install sshpass
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          # Stdlib-only module (no go.sum, no deps) — nothing to cache.
+          cache: false
+
+      - name: Build Golang installer
+        run: |
+          set -euo pipefail
+          cd install/pulse-go
+          # Static binary: no cgo, no libc coupling on the target box.
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/pulse-go .
+          /tmp/pulse-go --help
+          echo "golang installer built ($(stat -c%s /tmp/pulse-go) bytes)"
+
+      - name: Copy installer to the VPS
+        env:
+          # Step-level only, and already masked by the first step — the env
+          # dump below renders these as ***.
+          VPS_PASSWORD: ${{ github.event.client_payload.vps_password || github.event.inputs.vps_password }}
+          PKI_B64: ${{ github.event.client_payload.pki_b64 || github.event.inputs.pki_b64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          touch ~/.ssh/known_hosts && chmod 600 ~/.ssh/known_hosts
+          # accept the host key without prompting (runner is ephemeral)
+          ssh-keyscan -H "$VPS_IP" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          # The public key rides along when key auth is on: the installer
+          # appends it to /root/.ssh/authorized_keys (idempotent), which is
+          # what makes every later install/reset password-free.
+          EXTRA=()
+          if [ -s "$HOME/.ssh/pulse_authorized_key" ]; then
+            EXTRA+=("$HOME/.ssh/pulse_authorized_key")
+          fi
+          px_scp /tmp/pulse-go "${EXTRA[@]}" "root@${VPS_IP}:/tmp/"
+
+          # The shared OpenVPN CA, if the panel supplied one: reusing it is what
+          # keeps the already-shipped client profiles verifying against the new
+          # server. Without it a fresh CA is generated and repoint must re-embed.
+          if [ -n "$PKI_B64" ]; then
+            printf '%s' "$PKI_B64" | base64 -d > /tmp/pulse-pki.tgz
+            px_scp /tmp/pulse-pki.tgz "root@${VPS_IP}:/tmp/pulse-pki.tgz"
+            rm -f /tmp/pulse-pki.tgz
+            echo "OpenVPN CA payload delivered"
+          fi
+          echo "golang installer copied"
+
+      - name: Run installer
+        env:
+          VPS_PASSWORD: ${{ github.event.client_payload.vps_password || github.event.inputs.vps_password }}
+          PKI_B64: ${{ github.event.client_payload.pki_b64 || github.event.inputs.pki_b64 }}
+        run: |
+          set -euo pipefail
+          PKI_ARG=""
+          if [ -n "$PKI_B64" ]; then
+            # read it back off the VPS rather than echoing the local copy, and
+            # keep it out of `set -x`-style output by never printing it
+            PKI_B64_REMOTE="$(px_ssh \
+              'base64 -w0 /tmp/pulse-pki.tgz' 2>/dev/null || true)"
+            if [ -n "$PKI_B64_REMOTE" ]; then
+              PKI_ARG="--pki-b64 ${PKI_B64_REMOTE}"
+            fi
+          fi
+
+          # Detached inside the session so a transient TCP reset cannot kill the
+          # job halfway; we then poll its log to completion. The Go binary
+          # writes the same verdict lines as the bash installer, so the poll
+          # patterns are identical — only the log file differs.
+          px_ssh \
+            "chmod 755 /tmp/pulse-go; rm -f /tmp/pulse-go.log; nohup /tmp/pulse-go --ip ${VPS_IP} ${PKI_ARG} >/tmp/pulse-go.log 2>&1 & echo LAUNCHED"
+
+          for i in $(seq 1 150); do
+            sleep 10
+            STATE=$(px_ssh \
+              "grep -qE 'ALL PORTS ACTIVE|SOME PORTS MISSING' /tmp/pulse-go.log 2>/dev/null && echo DONE || echo RUNNING" \
+              2>/dev/null || echo SSH_BLIP)
+            echo "poll $i: $STATE"
+            [ "$STATE" = "DONE" ] && break
+          done
+
+          echo "=== golang install log ==="
+          px_ssh "cat /tmp/pulse-go.log" 2>/dev/null || true
+
+          echo "=== result ==="
+          RESULT=$(px_ssh \
+            "grep -cE 'ALL PORTS ACTIVE' /tmp/pulse-go.log 2>/dev/null || true" \
+            2>/dev/null || echo 0)
+          if [ "${RESULT:-0}" -ge 1 ]; then
+            echo "::notice::install complete on $VPS_IP"
+          else
+            echo "::error::golang install did not report its success verdict on $VPS_IP (log above)"
+            exit 1
+          fi
+
+      # The installer's own checks can only prove a socket is not bound to
+      # loopback. This runs from GitHub's network, so it proves two things the
+      # VPS cannot prove about itself: the ports answer a third party, and the
+      # DNS ACL actually refuses a public source (i.e. we did not accidentally
+      # create an open resolver — which would get the IP blocklisted).
+      - name: Verify from outside the VPS
+        env:
+          VPS_IP: ${{ github.event.client_payload.vps_ip || github.event.inputs.vps_ip }}
+        run: |
+          set -euo pipefail
+
+          echo "Probing $VPS_IP from GitHub's network, not from the VPS itself:"
+
+          for p in 53 8080 80 443 1080; do
+            if timeout 8 bash -c "exec 3<>/dev/tcp/$VPS_IP/$p" 2>/dev/null; then
+              echo "  tcp $p  OPEN"
+            else
+              echo "::error::tcp $p is not reachable from outside"
+              exit 1
+            fi
+          done
+
+          echo "HTTP on 8080:"
+          curl -sS -m 10 "http://$VPS_IP:8080/" | head -1 | sed 's/^/  /'
+
+          echo "DNS on 53 (a public source must be REFUSED, never answered):"
+          python3 - "$VPS_IP" <<'PYEOF'
+          import socket, struct, random, sys
+          srv = sys.argv[1]
+          pkt = struct.pack(">HHHHHH", random.randint(0, 65535), 0x0100, 1, 0, 0, 0)
+          for lab in b"example.com".split(b"."):
+              pkt += struct.pack("B", len(lab)) + lab
+          pkt += b"\x00" + struct.pack(">HH", 1, 1)
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          s.settimeout(8)
+          try:
+              s.sendto(pkt, (srv, 53))
+              data, addr = s.recvfrom(4096)
+          except socket.timeout:
+              print("  no reply (filtered) — fine, that is not an open resolver")
+              sys.exit(0)
+          rcode = struct.unpack(">H", data[2:4])[0] & 0xF
+          if rcode == 5:
+              print("  REFUSED as expected — this host is NOT an open resolver")
+          else:
+              print("  rcode=%d from %s — answered a public source: OPEN RESOLVER" % (rcode, addr))
+              sys.exit(1)
+          PYEOF
+          echo "external verification passed"
+
+      # ---- Report the outcome to the panel -------------------------------
+      # The payload lifecycle must not depend on an open (and up-to-date)
+      # browser tab: on install success the panel points every payload at
+      # this VPS and republishes the bundle. Callback failures only warn —
+      # the box work has already happened and the panel still offers
+      # Install/Publish to recover by hand. Same endpoint the classic
+      # workflow uses (repoint is additive — it does not care which
+      # installer produced the box).
+      - name: Report install to panel (repoint payloads)
+        env:
+          LIFECYCLE_TOKEN: ${{ secrets.WORKFLOW_SHARED_TOKEN }}
+        run: |
+          if [ -z "$LIFECYCLE_TOKEN" ]; then
+            echo "::warning::WORKFLOW_SHARED_TOKEN missing in repo secrets — panel callback skipped"
+            exit 0
+          fi
+          code=$(curl -sS -o /tmp/panel_cb.json -w '%{http_code}' -m 60 -X POST \
+            -H "X-Lifecycle-Token: $LIFECYCLE_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d "{\"ip\": \"$VPS_IP\"}" \
+            "https://pulse-tunnel-admin.auroratunnel.workers.dev/api/vps/repoint" || echo 000)
+          echo "panel repoint callback -> HTTP $code"
+          cat /tmp/panel_cb.json 2>/dev/null || true
+          echo
+          case "$code" in
+            2*) echo "payloads now point at $VPS_IP" ;;
+            *) echo "::warning::panel callback failed — payloads may still point at the old VPS; run Publish/Install from the panel" ;;
+          esac
