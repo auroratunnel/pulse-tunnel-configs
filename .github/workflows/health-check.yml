@@ -45,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      PANEL: https://pulse-tunnel-admin.auroratunnel.workers.dev
+      PANEL: https://pulse.178.128.13.209.nip.io
       LIFECYCLE_TOKEN: ${{ secrets.WORKFLOW_SHARED_TOKEN }}
       PORTS: '22 80 81 443 222 777 8080 8443 7100 1080'
       CRITICAL: '22 80 443 8080'
