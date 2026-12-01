@@ -30,7 +30,9 @@ on:
     - cron: '*/5 * * * *'
   workflow_dispatch:
   workflow_run:
-    workflows: ["Install Pulse Stack on VPS"]
+    workflows:
+      - "Install Pulse Stack on VPS"
+      - "Install Pulse Stack on VPS (Golang)"
     types: [completed]
 
 concurrency:
