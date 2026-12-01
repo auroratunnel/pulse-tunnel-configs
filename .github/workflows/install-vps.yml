@@ -419,12 +419,13 @@ jobs:
 
       # ---- Report the outcome to the panel -------------------------------
       # The payload lifecycle must not depend on an open (and up-to-date)
-      # browser tab: on install success the panel points every payload at
-      # this VPS and republishes the bundle; on uninstall success it drops
-      # this VPS's payloads. Callback failures only warn — the box work has
-      # already happened and the panel still offers Install/Publish to
-      # recover by hand.
-      - name: Report install to panel (repoint payloads)
+      # browser tab: on install success the panel REGISTERS this VPS as a
+      # Server + failover link on every payload WITHOUT moving any dial
+      # field (spec §2 — servers 1..N-1 keep serving every address); on
+      # uninstall success it drops this VPS's payloads. Callback failures
+      # only warn — the box work has already happened and the panel still
+      # offers Register/Publish to recover by hand.
+      - name: Report install to panel (register server)
         if: env.ACTION != 'uninstall'
         env:
           LIFECYCLE_TOKEN: ${{ secrets.WORKFLOW_SHARED_TOKEN }}
@@ -437,13 +438,13 @@ jobs:
             -H "X-Lifecycle-Token: $LIFECYCLE_TOKEN" \
             -H 'Content-Type: application/json' \
             -d "{\"ip\": \"$VPS_IP\"}" \
-            "https://pulse-tunnel-admin.auroratunnel.workers.dev/api/vps/repoint" || echo 000)
-          echo "panel repoint callback -> HTTP $code"
+            "https://pulse-tunnel-admin.auroratunnel.workers.dev/api/vps/register" || echo 000)
+          echo "panel register callback -> HTTP $code"
           cat /tmp/panel_cb.json 2>/dev/null || true
           echo
           case "$code" in
-            2*) echo "payloads now point at $VPS_IP" ;;
-            *) echo "::warning::panel callback failed — payloads may still point at the old VPS; run Publish/Install from the panel" ;;
+            2*) echo "server $VPS_IP registered — payloads unchanged, new failover node live" ;;
+            *) echo "::warning::panel callback failed — server may not be registered; register it from the panel" ;;
           esac
 
       - name: Report uninstall to panel (drop this VPS's payloads)
