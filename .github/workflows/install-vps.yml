@@ -166,19 +166,43 @@ jobs:
             echo "::error::no SSH key on the runner and no VPS_PASSWORD supplied" >&2
             exit 1
           fi
+          # Non-255 from ssh here is either the REMOTE command's own status
+          # or sshpass's auth-rejection code (5 on some versions) — and
+          # dying on the latter silently is how a wrong root password used
+          # to surface as a bare "exit code 5". Probe with a trivial command
+          # over the SAME transport: if the box won't run that either, it
+          # is credentials, and this ::error:: line is what the panel's
+          # failure diagnosis reads.
+          px_probe() { # $1 = rc, $2 = key|pass
+            local prc=255
+            if [ "$2" = pass ]; then
+              SSHPASS="$VPS_PASSWORD" sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" true >/dev/null 2>&1 || prc=$?
+            else
+              ssh -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "root@${VPS_IP}" true >/dev/null 2>&1 || prc=$?
+            fi
+            # 255 = the probe's connection itself blipped (the original
+            # command HAD already returned) — stay silent, old semantics.
+            # Any other non-zero = the box refused auth twice: announce it.
+            if [ "$prc" -ne 0 ] && [ "$prc" -ne 255 ]; then
+              echo "::error::SSH to root@${VPS_IP} refused ${2}-transport auth (probe exit ${prc}) — wrong root password or an unauthorized key; ssh's own output is right above" >&2
+            fi
+            exit "$1"
+          }
           rc=255
           for attempt in 1 2 3; do
             if [ -s "$HOME/.ssh/pulse_key" ]; then
               rc=0
               ssh -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "root@${VPS_IP}" "$@" || rc=$?
-              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+              if [ "$rc" -eq 0 ]; then exit 0; fi
+              if [ "$rc" -ne 255 ]; then px_probe "$rc" key; fi
             fi
             if [ -n "${VPS_PASSWORD:-}" ]; then
               rc=0
               SSHPASS="$VPS_PASSWORD" sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" "$@" || rc=$?
-              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+              if [ "$rc" -eq 0 ]; then exit 0; fi
+              if [ "$rc" -ne 255 ]; then px_probe "$rc" pass; fi
             fi
-            if [ "$attempt" -lt 3 ]; then sleep 6; fi
+            if [ "$attempt" -lt 3 ]; then sleep 15; fi
           done
           echo "::error::SSH to ${VPS_IP} failed after 3 attempts (key + password), last exit ${rc}" >&2
           exit "$rc"
@@ -194,19 +218,30 @@ jobs:
             echo "::error::no SSH key on the runner and no VPS_PASSWORD supplied" >&2
             exit 1
           fi
+          # scp runs no remote command, so anything other than 0/255 means
+          # the copy died — and sshpass reports a rejected password as its
+          # OWN exit code (5 on some versions). Announce it: a bare
+          # "exit code 5" with no ::error:: line is exactly how a wrong
+          # root password used to vanish from the panel's diagnosis.
+          px_die() { # $1 = rc
+            echo "::error::scp to ${VPS_IP} failed (exit ${1}) — wrong root password, unauthorized key, refused connection, or copy error (ssh/scp output is right above)" >&2
+            exit "$1"
+          }
           rc=255
           for attempt in 1 2 3; do
             if [ -s "$HOME/.ssh/pulse_key" ]; then
               rc=0
               scp -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "$@" || rc=$?
-              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+              if [ "$rc" -eq 0 ]; then exit 0; fi
+              if [ "$rc" -ne 255 ]; then px_die "$rc" key; fi
             fi
             if [ -n "${VPS_PASSWORD:-}" ]; then
               rc=0
               SSHPASS="$VPS_PASSWORD" sshpass -e scp "${OPTS[@]}" "$@" || rc=$?
-              if [ "$rc" -ne 255 ]; then exit "$rc"; fi
+              if [ "$rc" -eq 0 ]; then exit 0; fi
+              if [ "$rc" -ne 255 ]; then px_die "$rc" pass; fi
             fi
-            if [ "$attempt" -lt 3 ]; then sleep 6; fi
+            if [ "$attempt" -lt 3 ]; then sleep 15; fi
           done
           echo "::error::scp to ${VPS_IP} failed after 3 attempts (key + password), last exit ${rc}" >&2
           exit "$rc"
@@ -264,11 +299,15 @@ jobs:
           if [ -n "$PKI_B64" ]; then
             # read it back off the VPS rather than echoing the local copy, and
             # keep it out of `set -x`-style output by never printing it
+            # stderr is NOT suppressed: ssh's own "Permission denied" is
+            # half the diagnosis if the read-back below comes back empty.
             PKI_B64_REMOTE="$(px_ssh \
-              'base64 -w0 /tmp/pulse-pki.tgz' 2>/dev/null || true)"
-            if [ -n "$PKI_B64_REMOTE" ]; then
-              PKI_ARG="--pki-b64 ${PKI_B64_REMOTE}"
+              'base64 -w0 /tmp/pulse-pki.tgz' || true)"
+            if [ -z "$PKI_B64_REMOTE" ]; then
+              echo "::error::the shared OpenVPN CA was delivered to ${VPS_IP} but cannot be read back — refusing to continue: a silently fresh CA would break every shipped client profile"
+              exit 1
             fi
+            PKI_ARG="--pki-b64 ${PKI_B64_REMOTE}"
           fi
 
           # Detached inside the session so a transient TCP reset cannot kill the
