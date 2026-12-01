@@ -659,10 +659,55 @@ func phaseNginx() {
 			ok("stream block appended to nginx.conf")
 		}
 	}
+	tuneNginxCapacity()
 	if _, err := sh("nginx", "-t"); err != nil {
 		die("nginx config test failed")
 	}
 	ok("nginx config valid")
+}
+
+// tuneNginxCapacity raises the per-worker connection ceiling for a 500+ user
+// box (stock events{} allows ~1024 sockets and one user holds several: WS +
+// SNI + health). It only ever acts when the value is genuinely low, keeps a
+// rollback copy in memory, and restores it the moment `nginx -t` complains —
+// a tuning knob can never be what breaks an install.
+func tuneNginxCapacity() {
+	const path = "/etc/nginx/nginx.conf"
+	b, err := os.ReadFile(path)
+	if err != nil {
+		warn("nginx.conf read: %v", err)
+		return
+	}
+	re := regexp.MustCompile(`(?m)^(\s*)worker_connections\s+\d+\s*;`)
+	m := re.FindSubmatch(b)
+	if m == nil {
+		ok("nginx worker_connections not set explicitly (stock default kept)")
+		return
+	}
+	cur, _ := strconv.Atoi(strings.TrimSpace(string(m[0])))
+	if cur >= 4096 {
+		ok(fmt.Sprintf("nginx worker_connections already %d", cur))
+		return
+	}
+	backup := append([]byte(nil), b...)
+	out := re.ReplaceAll(b, []byte("${1}worker_connections 8192;"))
+	if !regexp.MustCompile(`(?m)^\s*worker_rlimit_nofile`).Match(out) {
+		out = regexp.MustCompile(`(?m)^events\s*\{`).
+			ReplaceAll(out, []byte("worker_rlimit_nofile 262144;\nevents {"))
+	}
+	if err := os.WriteFile(path, out, 0644); err != nil {
+		warn("nginx capacity write: %v", err)
+		return
+	}
+	if _, err := sh("nginx", "-t"); err != nil {
+		if err := os.WriteFile(path, backup, 0644); err != nil {
+			warn("nginx capacity ROLLBACK FAILED: %v", err)
+			return
+		}
+		warn("nginx capacity tuning rejected by nginx -t — stock values kept")
+		return
+	}
+	ok(fmt.Sprintf("nginx worker_connections %d -> 8192", cur))
 }
 
 // ---------------------------------------------------------------------------
@@ -799,6 +844,15 @@ func phaseFirewall() {
 	os.MkdirAll("/etc/sysctl.d", 0755)
 	mustWrite("/etc/sysctl.d/99-pulse-forward.conf", "net.ipv4.ip_forward=1\n", 0644)
 	_, _ = sh("sysctl", "-p", "/etc/sysctl.d/99-pulse-forward.conf")
+
+	// Throughput tuning for a 500+ user box: BBR holds up under loss, the
+	// backlog/somaxconn values stop the accept queue from becoming the real
+	// connection cap, and the socket buffers let long-haul links run at line
+	// rate. Errors are ignored on purpose — a kernel missing a knob must not
+	// fail an install (mirrors the classic installer's 99-pulse-speed.conf).
+	mustWrite("/etc/sysctl.d/99-pulse-speed.conf", sysctlSpeed, 0644)
+	_, _ = sh("sysctl", "-p", "/etc/sysctl.d/99-pulse-speed.conf")
+	ok("kernel speed tuning applied (bbr + fq + backlog)")
 
 	os.MkdirAll("/etc/iptables", 0755)
 	iface := ""

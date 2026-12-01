@@ -74,16 +74,36 @@ RuntimeDirectoryMode=0755
 WantedBy=multi-user.target
 `
 
+// ---- stage 10: kernel speed tuning ----------------------------------------
+// 500+ user throughput profile — mirrored by the classic installer's
+// /etc/sysctl.d/99-pulse-speed.conf so both installers tune identically.
+const sysctlSpeed = `net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 8192
+net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.ip_local_port_range = 1024 65535
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 600
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+`
+
 // ---- stage 4: badvpn -------------------------------------------------------
+// 4096 (was 512): one box must carry 500+ concurrent users and every user on
+// the udpgw path counts here — 512 was a silent ceiling under load.
 const badvpnUnit = `[Unit]
 Description=badvpn UDP gateway on port %i
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/badvpn-udpgw --listen-addr 0.0.0.0:%i --max-clients 512
+ExecStart=/usr/local/bin/badvpn-udpgw --listen-addr 0.0.0.0:%i --max-clients 4096
 Restart=always
 RestartSec=3
-LimitNOFILE=65535
+LimitNOFILE=262144
 
 [Install]
 WantedBy=multi-user.target

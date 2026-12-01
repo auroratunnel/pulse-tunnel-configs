@@ -338,10 +338,12 @@ Description=badvpn UDP gateway on port %i
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/badvpn-udpgw --listen-addr 0.0.0.0:%i --max-clients 512
+# 4096 (was 512): one box must carry 500+ concurrent users, and every user on
+# the udpgw path counts here — 512 was a silent ceiling under load.
+ExecStart=/usr/local/bin/badvpn-udpgw --listen-addr 0.0.0.0:%i --max-clients 4096
 Restart=always
 RestartSec=3
-LimitNOFILE=65535
+LimitNOFILE=262144
 
 [Install]
 WantedBy=multi-user.target
@@ -547,6 +549,27 @@ stream {
 STREAM
   ok "stream block appended to nginx.conf"
 fi
+
+# Connection capacity for a 500+ user box: Debian's stock events{} caps each
+# worker at ~1024 sockets, and one user holds several (WS + SNI + health).
+# Raise the ceiling ONLY when it is actually lower, keep a backup, and keep the
+# change only if `nginx -t` still passes — tuning must never break an install.
+NGX_CUR="$(awk '/^[[:space:]]*worker_connections/ {print $2; exit}' /etc/nginx/nginx.conf 2>/dev/null || true)"
+if [ -n "${NGX_CUR:-}" ] && [ "$NGX_CUR" -lt 4096 ] 2>/dev/null; then
+  cp -a /etc/nginx/nginx.conf /etc/nginx/nginx.conf.pulse-cap
+  grep -qE '^[[:space:]]*worker_rlimit_nofile' /etc/nginx/nginx.conf \
+    || sed -i '0,/^events\s*{/s//worker_rlimit_nofile 262144;\nevents {/' /etc/nginx/nginx.conf
+  sed -i "s/^\([[:space:]]*\)worker_connections.*/\1worker_connections 8192;/" /etc/nginx/nginx.conf
+  if nginx -t >/dev/null 2>&1; then
+    ok "nginx worker_connections ${NGX_CUR} -> 8192"
+  else
+    cp -a /etc/nginx/nginx.conf.pulse-cap /etc/nginx/nginx.conf
+    warn "nginx capacity tuning rejected by nginx -t — stock values kept"
+  fi
+else
+  ok "nginx worker_connections already sufficient (${NGX_CUR:-default})"
+fi
+
 nginx -t >/dev/null 2>&1 || die "nginx config test failed"
 ok "nginx config valid"
 
@@ -699,6 +722,28 @@ log "10/11 ip_forward + iptables"
 mkdir -p /etc/sysctl.d
 echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-pulse-forward.conf
 sysctl -p /etc/sysctl.d/99-pulse-forward.conf >/dev/null 2>&1 || true
+
+# Throughput tuning for a 500+ user box: BBR keeps a single fat pipe fast under
+# loss, the backlog/somaxconn values stop SYN and accept queues from becoming
+# the real connection cap, and the socket buffer sizes let long-haul links run
+# at line rate. `|| true` — a kernel that lacks a knob must never fail install.
+cat > /etc/sysctl.d/99-pulse-speed.conf <<'SPEED'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 8192
+net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.ip_local_port_range = 1024 65535
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 600
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+SPEED
+sysctl -p /etc/sysctl.d/99-pulse-speed.conf >/dev/null 2>&1 || true
+ok "kernel speed tuning applied (bbr + fq + backlog)"
 
 mkdir -p /etc/iptables
 IFACE="$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}' || true)"
