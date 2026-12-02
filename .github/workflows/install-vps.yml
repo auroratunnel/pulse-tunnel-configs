@@ -27,10 +27,12 @@ name: Install Pulse Stack on VPS
 # server row that launched it. Top-level `run-name:` accepts expressions —
 # unlike `run:` shell blocks, where GitHub rejects the expression opener (the
 # hazard documented in install/README.md). This line is NOT inside a run: block.
-# The Install/Uninstall prefix is load-bearing: the panel waits for the
+# The Install/Uninstall/Restart prefix is load-bearing: the panel waits for the
 # "Uninstall … <ip>" run to finish before it drops the row, so an older
-# completed Install run for the same box can never satisfy that wait.
-run-name: "${{ (github.event.client_payload.action == 'uninstall' || github.event.inputs.action == 'uninstall') && 'Uninstall' || 'Install' }} Pulse Stack on VPS — ${{ github.event.client_payload.vps_ip || github.event.inputs.vps_ip }}"
+# completed Install run for the same box can never satisfy that wait. Restart
+# carries its own prefix so an install status poll can never read a reboot run
+# as a fresh install.
+run-name: "${{ (github.event.client_payload.action == 'reboot' || github.event.inputs.action == 'reboot') && 'Restart' || (github.event.client_payload.action == 'uninstall' || github.event.inputs.action == 'uninstall') && 'Uninstall' || 'Install' }} Pulse Stack on VPS — ${{ github.event.client_payload.vps_ip || github.event.inputs.vps_ip }}"
 
 on:
   repository_dispatch:
@@ -51,12 +53,13 @@ on:
         type: string
         default: ""
       action:
-        description: "install the stack, or uninstall it (SSH is never touched)"
+        description: "install the stack, uninstall it (SSH is never touched), or reboot the box (restart — no script, no PKI)"
         required: false
         type: choice
         options:
           - install
           - uninstall
+          - reboot
         default: install
 
 concurrency:
@@ -65,7 +68,7 @@ concurrency:
 
 jobs:
   install:
-    name: "${{ (github.event.client_payload.action == 'uninstall' || github.event.inputs.action == 'uninstall') && 'Uninstall from VPS' || 'Install on VPS' }}"
+    name: "${{ (github.event.client_payload.action == 'reboot' || github.event.inputs.action == 'reboot') && 'Restart on VPS' || (github.event.client_payload.action == 'uninstall' || github.event.inputs.action == 'uninstall') && 'Uninstall from VPS' || 'Install on VPS' }}"
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
@@ -124,8 +127,8 @@ jobs:
           fi
           # The mode decides which script is launched below, so reject anything
           # unexpected here instead of failing later on a confusing path error.
-          if [ "$ACTION" != "install" ] && [ "$ACTION" != "uninstall" ]; then
-            echo "::error::action must be install or uninstall (got: $ACTION)"; exit 1
+          if [ "$ACTION" != "install" ] && [ "$ACTION" != "uninstall" ] && [ "$ACTION" != "reboot" ]; then
+            echo "::error::action must be install, uninstall or reboot (got: $ACTION)"; exit 1
           fi
           echo "Target: $VPS_IP — $ACTION"
 
@@ -255,7 +258,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq sshpass
 
+      # No script rides along for a restart — reboot skips both copy and run.
       - name: Copy installer to the VPS
+        if: env.ACTION != 'reboot'
         env:
           # Step-level only, and already masked by the first step — the env
           # dump below renders these as ***.
@@ -290,6 +295,7 @@ jobs:
           echo "installer copied"
 
       - name: Run installer
+        if: env.ACTION != 'reboot'
         env:
           VPS_PASSWORD: ${{ github.event.client_payload.vps_password || github.event.inputs.vps_password }}
           PKI_B64: ${{ github.event.client_payload.pki_b64 || github.event.inputs.pki_b64 }}
@@ -340,6 +346,76 @@ jobs:
             exit 1
           fi
 
+      # ---- reboot: restart the box through the same SSH transport -------
+      # The panel cannot open sockets (Workers), so "Restart server" rides the
+      # exact plumbing install/uninstall already use. The reboot deliberately
+      # kills the SSH session that requested it: dropping mid-command is
+      # EXPECTED (exit 255), and the boot id taken before the request is the
+      # proof afterwards that the kernel really came back up fresh rather
+      # than the command silently never landing.
+      - name: Restart the server
+        if: env.ACTION == 'reboot'
+        env:
+          VPS_PASSWORD: ${{ github.event.client_payload.vps_password || github.event.inputs.vps_password }}
+        run: |
+          set -euo pipefail
+          BEFORE=$(px_ssh 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)
+          if [ -z "$BEFORE" ]; then
+            echo "::error::cannot read boot id on $VPS_IP before restarting — is SSH healthy?"
+            exit 1
+          fi
+
+          RC=0
+          OUT=$(px_ssh \
+            "nohup sh -c 'sleep 1; systemctl reboot || /sbin/reboot || reboot' >/tmp/pulse-reboot.log 2>&1 & echo REBOOT_QUEUED" \
+            2>/dev/null) || RC=$?
+          echo "queue rc=$RC out=$OUT"
+          case "$OUT" in
+            *REBOOT_QUEUED*) echo "reboot queued on $VPS_IP" ;;
+            *)
+              if [ "$RC" -ne 255 ]; then
+                echo "::error::reboot command failed on $VPS_IP (rc=$RC) — box NOT restarted"
+                exit "$RC"
+              fi
+              echo "session dropped before the ack — proceeding to watch the box go down"
+              ;;
+          esac
+
+          # Watch it go down (up to 2 min), then wait for it to come back
+          # (up to 5 min). SSH is the liveness signal; the stack ports are
+          # verified by the next step.
+          DOWN=0
+          for i in $(seq 1 24); do
+            if timeout 5 bash -c "exec 3<>/dev/tcp/$VPS_IP/22" 2>/dev/null; then
+              sleep 5
+            else
+              echo "box went down after $((i*5))s"
+              DOWN=1
+              break
+            fi
+          done
+          [ "$DOWN" -eq 1 ] || echo "::warning::SSH never dropped within 2 min — checking the boot id below instead"
+
+          for i in $(seq 1 60); do
+            if timeout 5 bash -c "exec 3<>/dev/tcp/$VPS_IP/22" 2>/dev/null; then
+              echo "SSH back up after ~$((i*5))s"
+              break
+            fi
+            sleep 5
+            if [ "$i" -eq 60 ]; then
+              echo "::error::$VPS_IP did not come back within 5 minutes of the restart"
+              exit 1
+            fi
+          done
+
+          AFTER=$(px_ssh 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)
+          if [ -n "$AFTER" ] && [ "$AFTER" != "$BEFORE" ]; then
+            echo "::notice::restart confirmed on $VPS_IP (boot id changed)"
+          else
+            echo "::error::boot id on $VPS_IP is unchanged — the restart never happened"
+            exit 1
+          fi
+
       # The installer's own checks can only prove a socket is not bound to
       # loopback. This runs from GitHub's network, so it proves two things the
       # VPS cannot prove about itself: the ports answer a third party, and the
@@ -354,6 +430,32 @@ jobs:
           ACTION: ${{ github.event.client_payload.action || github.event.inputs.action || 'install' }}
         run: |
           set -euo pipefail
+
+          # After a restart the box is up but its services race systemd —
+          # probe with a retry window instead of demanding instant answers.
+          if [ "$ACTION" = "reboot" ]; then
+            echo "Probing $VPS_IP from GitHub's network — waiting for the stack to come back:"
+            FAIL=1
+            for i in $(seq 1 18); do
+              TRY_FAIL=0
+              for p in 22 80 443 8080 1080; do
+                timeout 8 bash -c "exec 3<>/dev/tcp/$VPS_IP/$p" 2>/dev/null || TRY_FAIL=1
+              done
+              if [ "$TRY_FAIL" -eq 0 ]; then
+                echo "  all stack ports OPEN (attempt $i)"
+                FAIL=0
+                break
+              fi
+              echo "  attempt $i: still coming up"
+              sleep 5
+            done
+            if [ "$FAIL" -ne 0 ]; then
+              echo "::error::tcp 22/80/443/8080/1080 not all reachable on $VPS_IP after the restart"
+              exit 1
+            fi
+            echo "external verification passed (box restarted, stack back up)"
+            exit 0
+          fi
 
           if [ "$ACTION" = "uninstall" ]; then
             echo "Probing $VPS_IP from GitHub's network — stack gone, SSH survived:"
@@ -426,7 +528,7 @@ jobs:
       # only warn — the box work has already happened and the panel still
       # offers Register/Publish to recover by hand.
       - name: Report install to panel (register server)
-        if: env.ACTION != 'uninstall'
+        if: env.ACTION == 'install'
         env:
           LIFECYCLE_TOKEN: ${{ secrets.WORKFLOW_SHARED_TOKEN }}
         run: |
@@ -468,3 +570,4 @@ jobs:
             2*) echo "payloads of $VPS_IP dropped from the panel" ;;
             *) echo "::warning::panel callback failed — payloads of $VPS_IP may remain; check the panel" ;;
           esac
+
