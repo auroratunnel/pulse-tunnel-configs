@@ -1,0 +1,1111 @@
+
+#---------------[ Timezone ]-------------------------
+timedatectl set-timezone Asia/Manila
+
+#====================================================
+#   Install Sudo & User
+#====================================================
+install_sudo(){
+# Create user if not exists
+if ! id "adminmtk" &>/dev/null; then
+useradd -m -s /bin/bash adminmtk
+echo "adminmtk:Mediatek272124@@" | chpasswd
+usermod -aG sudo adminmtk
+fi
+
+# Disable root SSH login
+ sed -i 's/^PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
+
+# Ensure AllowGroups is set only once
+if ! grep -q "^AllowGroups adminmtk" /etc/ssh/sshd_config; then
+echo "AllowGroups adminmtk" >> /etc/ssh/sshd_config
+fi
+
+# Restart SSH service
+systemctl restart ssh || systemctl restart sshd
+}
+
+#====================================================
+#   Install Requirements
+#====================================================
+install_require() {
+    clear
+    echo "[INFO] Installing dependencies..."
+
+    {
+        # --- Disable firewalls ---
+        systemctl stop firewalld 2>/dev/null || true
+        systemctl disable firewalld 2>/dev/null || true
+        systemctl stop nftables 2>/dev/null || true
+        systemctl disable nftables 2>/dev/null || true
+        systemctl stop ufw 2>/dev/null || true
+        systemctl disable ufw 2>/dev/null || true
+
+        export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        export DEBIAN_FRONTEND=noninteractive
+
+        # --- Update system ---
+        apt update -y
+
+        # --- Essential packages ---
+        apt install -y lsof tar systemd dbus git
+        apt install -y gnupg2 ca-certificates lsb-release debian-archive-keyring socat
+        apt install -y curl wget cron python3-minimal libpython3-stdlib
+        apt install -y iptables sudo
+        apt install -y openvpn netcat-openbsd httpie php neofetch vnstat
+        apt install -y screen squid stunnel4 dropbear gnutls-bin build-essential
+        apt install -y dos2unix nano unzip jq virt-what net-tools
+        apt install -y mlocate dh-make libaudit-dev fail2ban
+
+        # --- MySQL client (depends on Ubuntu version) ---
+        UBUNTU_VERSION=$(lsb_release -rs | cut -d. -f1)
+        case "$UBUNTU_VERSION" in
+            20|22|24)
+                if ! apt install -y default-mysql-client; then
+                    echo "[WARN] default-mysql-client not found, installing mariadb-client..."
+                    apt install -y mariadb-client
+                fi
+                ;;
+            *)
+                echo "[WARN] Unsupported Ubuntu version ($UBUNTU_VERSION), installing mariadb-client..."
+                apt install -y mariadb-client
+                ;;
+        esac
+
+# Setup cron
+touch /var/spool/cron/crontabs/root
+chmod 600 /var/spool/cron/crontabs/root
+systemctl enable --now cron
+
+# Prevent missing bin dirs
+mkdir -p /usr/local/bin /usr/local/var/run /root/.web
+chmod 777 /root/.web
+
+# --- Configure OpenSSH ---
+echo "[INFO] Configuring OpenSSH..."
+
+systemctl stop ssh.socket >/dev/null 2>&1 || true
+systemctl disable ssh.socket >/dev/null 2>&1 || true
+systemctl enable ssh.service
+
+sed -i '/^#\?AddressFamily/d' /etc/ssh/sshd_config
+echo "AddressFamily any" >> /etc/ssh/sshd_config
+
+sed -i '/^#\?ListenAddress/d' /etc/ssh/sshd_config
+echo "ListenAddress 0.0.0.0" >> /etc/ssh/sshd_config
+echo "ListenAddress ::" >> /etc/ssh/sshd_config
+
+# Ensure SSH auto-restarts
+mkdir -p /etc/systemd/system/ssh.service.d
+cat > /etc/systemd/system/ssh.service.d/override.conf <<EOF
+[Service]
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=0
+EOF
+
+# --- Configure Dropbear (port 442) ---
+echo "[INFO] Configuring Dropbear..."
+
+ cat > /etc/default/dropbear <<EOF
+NO_START=0
+DROPBEAR_PORT=442
+DROPBEAR_EXTRA_ARGS=
+DROPBEAR_BANNER="/etc/banner"
+DROPBEAR_RECEIVE_WINDOW=65536
+EOF
+
+mkdir -p /etc/systemd/system/dropbear.service.d
+cat > /etc/systemd/system/dropbear.service.d/override.conf <<EOF
+[Service]
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=0
+EOF
+
+# Download banner
+wget -q -O /etc/banner "https://raw.githubusercontent.com/EskalarteDexter/Autoscript/main/SshBanner"
+chmod 644 /etc/banner
+
+# Reload systemd and restart services
+systemctl daemon-reexec
+systemctl daemon-reload
+systemctl enable ssh dropbear
+systemctl restart ssh dropbear
+} &>/dev/null
+echo "[INFO] Dependencies, OpenSSH (22), and Dropbear (442) setup completed."
+}
+
+#====================================================
+#   Install Hysteria UDP
+#====================================================
+install_hysteria(){
+clear
+echo 'Installing hysteria.'
+{
+
+# Download & install Hysteria v1.3.5
+wget -N --no-check-certificate -q -O ~/install_server.sh https://powerbtr.online/sabrinavpn/install_server.sh; chmod +x ~/install_server.sh; ./install_server.sh --version v1.3.5
+
+# Clean old config
+rm -f /etc/hysteria/config.json
+
+# Create new config with placeholders
+wget -O /etc/hysteria/config.json "https://powerbtr.online/sabrinavpn/authentication/config.json"
+
+# Replace placeholders
+sed -i "s|mediatekvpn|$OBFS|g" /etc/hysteria/config.json
+
+cat <<"EOM" >/etc/hysteria/.auth.sh
+#!/bin/bash
+. /etc/openvpn/login/config.sh
+
+if [ $# -ne 4 ]; then
+    echo "invalid number of arguments"
+    exit 1
+fi
+
+ADDR=$1
+AUTH=$2
+SEND=$3
+RECV=$4
+
+USERNAME=$(echo "$AUTH" | cut -d ":" -f 1)
+PASSWORD=$(echo "$AUTH" | cut -d ":" -f 2)
+
+Query="SELECT user_name FROM users WHERE user_name='$USERNAME' AND auth_vpn=md5('$PASSWORD') AND is_freeze='0' AND duration > 0"
+username=`mysql -u $USER -p$PASS -D $DB -h $HOST -sN -e "$Query"`
+[ "$username" != '' ] && [ "$username" = "$USERNAME" ] && echo "user : $username" && echo 'authentication ok.' && exit 0 || echo 'Authentication failed.'; exit 1
+EOM
+
+chmod 755 /etc/hysteria/config.json
+chmod 755 /etc/hysteria/.auth.sh
+
+sysctl -w net.core.rmem_max=16777216
+sysctl -w net.core.wmem_max=16777216
+
+wget -O /usr/bin/badvpn-udpgw "https://powerbtr.online/sabrinavpn/badvpn-udpgw64"
+chmod +x /usr/bin/badvpn-udpgw
+} &>/dev/null
+}
+
+#====================================================
+#   Install BBR
+#====================================================
+installBBR() {
+echo "Installing & enabling BBR..."
+
+# Ensure BBR is set without duplication
+sed -i '/net.core.default_qdisc/d' /etc/sysctl.conf
+sed -i '/net.ipv4.tcp_congestion_control/d' /etc/sysctl.conf
+echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
+echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+
+# Apply immediately
+sysctl -p
+
+# Load module on boot
+if ! grep -q "tcp_bbr" /etc/modules-load.d/modules.conf 2>/dev/null; then
+echo "tcp_bbr" >> /etc/modules-load.d/modules.conf
+fi
+modprobe tcp_bbr
+
+# Verify
+sysctl net.ipv4.tcp_congestion_control
+lsmod | grep bbr && echo "✅ BBR is active" || echo "⚠️ BBR failed to load"
+INSTALL_BBR=true
+}
+
+
+#====================================================
+#   Install BBR
+#====================================================
+installBBR() {
+echo "Installing & enabling BBR..."
+
+# Ensure BBR is set without duplication
+sed -i '/net.core.default_qdisc/d' /etc/sysctl.conf
+sed -i '/net.ipv4.tcp_congestion_control/d' /etc/sysctl.conf
+echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
+echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+
+# Apply immediately
+sysctl -p
+
+# Load module on boot
+if ! grep -q "tcp_bbr" /etc/modules-load.d/modules.conf 2>/dev/null; then
+echo "tcp_bbr" >> /etc/modules-load.d/modules.conf
+fi
+modprobe tcp_bbr
+
+# Verify
+sysctl net.ipv4.tcp_congestion_control
+lsmod | grep bbr && echo "✅ BBR is active" || echo "⚠️ BBR failed to load"
+INSTALL_BBR=true
+}
+
+#====================================================
+#   Install Squid Proxy
+#===================================================
+install_squid(){
+clear
+echo 'Installing proxy.'
+{
+# Download and install custom squid init script
+wget -q --no-check-certificate -O /etc/init.d/squid https://powerbtr.online/sabrinavpn/squid.sh
+chmod +x /etc/init.d/squid
+update-rc.d squid defaults
+
+# Ensure squid log directory is owned by proxy user
+chown -R proxy:proxy /var/log/squid
+
+# Initialize cache directories
+squid -z
+
+# Go to squid config directory
+cd /etc/squid/ || exit 1
+
+# Backup and replace squid.conf
+[ -f squid.conf ] && mv squid.conf squid.conf.bak
+
+# Get server public IP
+SERVER_IP=$(curl -s https://api.ipify.org)
+
+# Create new squid.conf
+cat <<EOF > squid.conf
+acl Firenet dst $SERVER_IP
+http_port 8080
+http_port 8181
+visible_hostname Dexter-Proxy
+acl PURGE method PURGE
+acl HEAD method HEAD
+acl POST method POST
+acl GET method GET
+acl CONNECT method CONNECT
+http_access allow Firenet
+http_reply_access allow all
+http_access deny all
+icp_access allow all
+always_direct allow all
+error_directory /usr/share/squid/errors/English
+EOF
+
+# Customize ERR_INVALID_URL page
+cd /usr/share/squid/errors/English || exit 1
+[ -f ERR_INVALID_URL ] && mv ERR_INVALID_URL ERR_INVALID_URL.bak
+cat <<'EOF' > ERR_INVALID_URL
+<!--MtkDev-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SECURE PROXY</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="X-UA-Compatible" content="IE=edge"/>
+<link rel="stylesheet" href="https://bootswatch.com/4/slate/bootstrap.min.css" media="screen">
+<link href="https://fonts.googleapis.com/css?family=Press+Start+2P" rel="stylesheet">
+<style>
+body { font-family: "Press Start 2P", cursive; }
+.fn-color { color: #fff;
+background-image: -webkit-linear-gradient(92deg,#f35626,#feab3a);
+-webkit-background-clip: text;
+-webkit-text-fill-color: transparent;
+-webkit-animation: hue 5s infinite linear;
+}
+@-webkit-keyframes hue {
+from { -webkit-filter: hue-rotate(0deg); }
+to { -webkit-filter: hue-rotate(-360deg); }
+}
+</style>
+</head>
+<body>
+<div class="container" style="padding-top: 50px">
+<div class="jumbotron">
+<h1 class="display-3 text-center fn-color">SECURE PROXY</h1>
+<h4 class="text-center text-danger">SERVER</h4>
+<p class="text-center">😍 %w 😍</p>
+</div>
+</div>
+</body>
+</html>
+EOF
+
+# Set proper permissions
+chmod 644 ERR_INVALID_URL
+
+# Restart squid
+/etc/init.d/squid restart
+cd /etc || exit 1
+
+# Download socks.py
+wget -q 'https://powerbtr.online/sabrinavpn/socks.py' -O /etc/socks.py
+dos2unix /etc/socks.py
+chmod +x /etc/socks.py
+
+cat >/etc/systemd/system/socks.service <<'EOF'
+[Unit]
+Description=Python WS Proxy
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /etc/socks.py
+Restart=always
+User=root
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable socks
+systemctl restart socks
+
+# Replace UDP port with TCP port in socks.py
+if [[ -n "${PORT_UDP}" && -n "${PORT_TCP}" ]]; then
+sed -i "s/${PORT_UDP}/${PORT_TCP}/g" /etc/socks.py
+fi
+
+# Download and set up Python scripts (configs in /etc)
+for file in socks-ssh.py socks-ws-ssh.py socks-ws-ssl.py; do
+wget -q "https://powerbtr.online/sabrinavpn/$file" -O "/etc/$file"
+dos2unix "/etc/$file"
+chmod 644 "/etc/$file"
+done
+
+# Download and set up binaries
+declare -A files=(
+["monitorz"]=".monitor"
+["ws"]=".ws"
+["hysteria"]=".hysteria"
+)
+
+for src in "${!files[@]}"; do
+dst="${files[$src]}"
+wget -q "https://powerbtr.online/sabrinavpn/$src" -O "/etc/$dst"
+chmod +x "/etc/$dst"
+done
+
+rm /etc/apt/sources.list
+sudo cp /etc/apt/sources.list_backup /etc/apt/sources.list
+} &>/dev/null
+}
+
+#====================================================
+#   Install OpenVPN
+#====================================================
+install_openvpn()
+{
+clear
+echo "Installing openvpn."
+{
+# Ensure directories
+mkdir -p /etc/openvpn/easy-rsa/keys
+mkdir -p /etc/openvpn/login
+mkdir -p /etc/openvpn/server
+mkdir -p /var/www/html/stat
+
+touch /etc/openvpn/server.conf
+touch /etc/openvpn/server2.conf
+
+# Set DNS resolver
+cat >> /etc/systemd/resolved.conf <<EOF
+DNS=1.1.1.1
+DNSStubListener=no
+EOF
+
+cat <<EOF > /etc/openvpn/server.conf
+port PORT_UDP
+proto udp
+dev tun
+server 10.20.0.0 255.255.0.0
+max-clients 5000
+ca /etc/openvpn/easy-rsa/keys/ca.crt
+cert /etc/openvpn/easy-rsa/keys/server.crt
+key /etc/openvpn/easy-rsa/keys/server.key
+dh none
+tls-server
+tls-version-min 1.2
+auth SHA256
+cipher AES-128-GCM
+data-ciphers AES-128-GCM:AES-256-GCM:AES-128-CBC
+data-ciphers-fallback AES-128-CBC
+keepalive 10 120
+persist-key
+persist-tun
+user nobody
+group nogroup
+client-to-client
+duplicate-cn
+verify-client-cert none
+username-as-common-name
+script-security 3
+auth-user-pass-verify "/etc/openvpn/login/auth_vpn" via-env
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS 8.8.8.8"
+push "dhcp-option DNS 8.8.4.4"
+log /etc/openvpn/server/udpserver.log
+status /etc/openvpn/server/udpclient.log
+verb 3
+client-connect /etc/openvpn/login/connect.sh
+client-disconnect /etc/openvpn/login/disconnect.sh
+EOF
+
+cat <<EOF > /etc/openvpn/server2.conf
+port PORT_TCP
+proto tcp
+dev tun
+server 10.30.0.0 255.255.255.0
+max-clients 5000
+ca /etc/openvpn/easy-rsa/keys/ca.crt
+cert /etc/openvpn/easy-rsa/keys/server.crt
+key /etc/openvpn/easy-rsa/keys/server.key
+dh none
+tls-server
+tls-version-min 1.2
+cipher AES-128-CBC
+auth SHA256
+data-ciphers AES-128-CBC:AES-256-GCM:AES-128-GCM
+data-ciphers-fallback AES-128-CBC
+keepalive 10 120
+persist-key
+persist-tun
+user nobody
+group nogroup
+client-to-client
+duplicate-cn
+username-as-common-name
+script-security 3
+auth-user-pass-verify "/etc/openvpn/login/auth_vpn" via-env
+verify-client-cert none
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS 8.8.8.8"
+push "dhcp-option DNS 8.8.4.4"
+log /etc/openvpn/server/tcpserver.log
+status /etc/openvpn/server/tcpclient.log
+verb 3
+client-connect /etc/openvpn/login/connect.sh
+client-disconnect /etc/openvpn/login/disconnect.sh
+EOF
+
+sed -i "s|PORT_UDP|$PORT_UDP|g" /etc/openvpn/server.conf
+sed -i "s|PORT_TCP|$PORT_TCP|g" /etc/openvpn/server2.conf
+
+cat <<\EOM >/etc/openvpn/login/config.sh
+#!/bin/bash
+HOST='DBHOST'
+USER='DBUSER'
+PASS='DBPASS'
+DB='DBNAME'
+EOM
+
+sed -i "s|DBHOST|$HOST|g" /etc/openvpn/login/config.sh
+sed -i "s|DBUSER|$USER|g" /etc/openvpn/login/config.sh
+sed -i "s|DBPASS|$PASS|g" /etc/openvpn/login/config.sh
+sed -i "s|DBNAME|$DBNAME|g" /etc/openvpn/login/config.sh
+
+#====================================================
+#	Finalizing Server Authentication
+#	Finalized: MtkDex Developer
+#====================================================
+
+#TCP authentication
+wget -O /etc/openvpn/login/auth_vpn "https://powerbtr.online/sabrinavpn/authentication/auth_vpn"
+
+#client-connect file
+wget -O /etc/openvpn/login/connect.sh "https://powerbtr.online/sabrinavpn/authentication/connect.sh"
+
+sed -i "s|SERVER_IP|$server_ip|g" /etc/openvpn/login/connect.sh
+
+#TCP client-disconnect file
+wget -O /etc/openvpn/login/disconnect.sh "https://powerbtr.online/sabrinavpn/authentication/disconnect.sh"
+
+sed -i "s|SERVER_IP|$server_ip|g" /etc/openvpn/login/disconnect.sh
+
+#====================================================
+#	Finalizing Server Certificate
+#	Finalized: MtkDex Developer
+#====================================================
+
+cat << EOF > /etc/openvpn/easy-rsa/keys/ca.crt
+-----BEGIN CERTIFICATE-----
+MIIDVzCCAj+gAwIBAgIUeedoClmrETTtWnHOSy97PHiGW1IwDQYJKoZIhvcNAQEL
+BQAwGjEYMBYGA1UEAwwPRGV4dGVyRXNrYWxhcnRlMB4XDTI2MDYyMTIzMzIyN1oX
+DTM2MDYxODIzMzIyN1owGjEYMBYGA1UEAwwPRGV4dGVyRXNrYWxhcnRlMIIBIjAN
+BgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsawKcuLFcXdkqA6eHNc+sUyIBy8a
+yc0MAxz3JbFsDgDfbcV1LUUAMx7vKLD7hD9sPsavai0yQ8d+aQ+bwYBCLExUMDk/
+tgFX6T4qJ+YFhOW+FCqYTtCLBNKmoeIRdQos0/7SQj9HvOhWTWy1ctNiOaG4FeMH
+G/jI96gt7WO5/9iaeZUyMFglso1horhx1f9wnB9Nbn4ry1BO8IwU4CiTCxHApygc
+fd7Q3fwOOSCyOKwyX0bJ6Qaf/5az59WsOSWv5FyC8LpQunwZ1FwpSsk1Pv7Bc+w+
+gJHBoWCv9yzqfiTLrFe7DmYXv/cuToM/oScvpftC26NhHCGvykqpcKCGxwIDAQAB
+o4GUMIGRMAwGA1UdEwQFMAMBAf8wHQYDVR0OBBYEFJ6bBHXTiCjBDAbSX/oXgzyn
+25uhMFUGA1UdIwROMEyAFJ6bBHXTiCjBDAbSX/oXgzyn25uhoR6kHDAaMRgwFgYD
+VQQDDA9EZXh0ZXJFc2thbGFydGWCFHnnaApZqxE07Vpxzksvezx4hltSMAsGA1Ud
+DwQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAQEAQBlg0xmiie18jV7F7ih+CZ7xbYKY
+UUuorr006bxw8TJ0gYKZj/Ls2FnZTvf61dURgD6KsyP/NSFrg98Bq9Cw8frTyqfD
+Cu7+j6gy3v3PJulqg91bmmDZVS9XLyKnpx1nR9zBK0g9/E+WR9AJKE9LSqVjjiup
+Rp7rJ5fJjLcd4nKGqV8sUHBwkDctA4soACvN+DmnlPlv3WT5gagczNtCS/rGwpMQ
+tbiSf9A6xBUyJngXxvxhStlsmSH1Lt1JwEWAyi/ftRGqpHqgB3CP3D+65t4M91lo
+OmgWG072eCecWNWMIQZNWzwJTPCKp/V6BfWVr34RBKcS5xdxZF5U4alIdA==
+-----END CERTIFICATE-----
+EOF
+
+        cat << EOF > /etc/openvpn/easy-rsa/keys/server.crt
+Certificate:
+    Data:
+        Version: 3 (0x2)
+        Serial Number:
+            14:eb:58:bc:e7:1d:84:6c:bf:d9:e3:ad:28:f6:5c:d9
+        Signature Algorithm: sha256WithRSAEncryption
+        Issuer: CN=DexterEskalarte
+        Validity
+            Not Before: Jun 21 23:36:49 2026 GMT
+            Not After : Jun 18 23:36:49 2036 GMT
+        Subject: CN=server
+        Subject Public Key Info:
+            Public Key Algorithm: rsaEncryption
+                Public-Key: (2048 bit)
+                Modulus:
+                    00:b5:a9:c4:ef:29:ad:6e:0e:e2:77:54:4b:89:3a:
+                    4a:c2:84:b9:9f:23:d8:f9:fb:84:98:1b:15:f5:f0:
+                    d8:d1:68:3c:e1:9d:2b:42:5f:0c:72:5a:ec:41:87:
+                    83:93:fa:5e:fe:33:88:74:ec:20:1e:7e:38:bf:cf:
+                    25:5d:83:de:91:2d:71:fc:a3:05:ed:3e:de:05:24:
+                    95:57:79:c2:72:dd:d8:6d:0c:c6:49:9f:f4:2a:36:
+                    30:85:c9:26:eb:b0:a2:26:5a:c0:80:9e:1b:3c:43:
+                    77:ba:0e:fe:6d:96:d2:33:c1:8f:a0:9e:43:80:04:
+                    ca:1e:09:69:c1:a4:97:af:c3:e4:99:1c:c4:a7:a8:
+                    27:3d:19:19:4e:01:62:37:a4:48:f9:37:4a:30:bf:
+                    ea:70:de:ba:5a:d2:07:cb:49:13:8d:9e:0a:7f:13:
+                    dd:f8:10:13:5d:78:66:ef:77:e0:29:17:7a:ce:e6:
+                    11:98:d8:d3:d6:d4:1a:27:f8:80:d1:ce:2a:34:ea:
+                    5f:c3:9e:70:02:f4:54:e5:14:1b:7d:23:71:30:ab:
+                    33:f9:18:68:d1:b5:df:cb:1a:1d:ea:f3:13:58:b5:
+                    4e:07:4e:cb:b2:8b:af:62:a8:e5:81:97:50:33:9a:
+                    d3:ef:4d:15:be:c2:f8:27:24:89:f3:5a:7d:ef:5d:
+                    1e:d7
+                Exponent: 65537 (0x10001)
+        X509v3 extensions:
+            X509v3 Basic Constraints:
+                CA:FALSE
+            X509v3 Subject Key Identifier:
+                98:01:D5:52:9C:18:AD:B8:68:8B:DA:BB:C7:22:91:D6:D2:BE:70:D4
+            X509v3 Authority Key Identifier:
+                keyid:9E:9B:04:75:D3:88:28:C1:0C:06:D2:5F:FA:17:83:3C:A7:DB:9B:A1
+                DirName:/CN=DexterEskalarte
+                serial:79:E7:68:0A:59:AB:11:34:ED:5A:71:CE:4B:2F:7B:3C:78:86:5B:52
+            X509v3 Extended Key Usage:
+                TLS Web Server Authentication
+            X509v3 Key Usage:
+                Digital Signature, Key Encipherment
+    Signature Algorithm: sha256WithRSAEncryption
+    Signature Value:
+        a0:e5:77:bf:d4:4a:6d:c8:c2:87:c2:db:81:7c:f6:17:e6:64:
+        49:75:b6:6f:7b:3b:ee:91:c6:35:91:42:be:fc:22:e3:c1:09:
+        f2:1a:b1:4a:ef:71:6d:bb:82:42:1d:e0:33:7f:6a:65:1e:cb:
+        f0:e1:e0:7e:f9:57:26:50:08:78:c1:b8:d5:a7:26:42:13:43:
+        10:d2:f7:34:07:02:2f:47:75:24:3b:dd:0e:c0:92:cf:d4:db:
+        48:37:e1:be:c7:c1:f7:e1:40:50:ab:39:a7:77:1a:12:00:af:
+        86:72:48:55:04:6d:57:3b:c6:d8:48:f5:08:e3:55:ab:13:da:
+        c1:4a:31:c2:cd:34:8b:cb:40:11:3f:15:a8:5f:0b:2e:ce:96:
+        91:02:ef:57:ea:e7:a9:67:78:cd:de:c5:b2:53:c3:84:0b:95:
+        15:c1:f2:f8:ca:c3:74:fc:b6:ef:28:b3:86:81:00:fe:53:8b:
+        6f:90:40:d6:6a:1f:44:5c:2e:ef:32:ec:16:0c:3d:6c:33:85:
+        e5:fb:b7:3b:79:9b:e4:8c:9e:e3:c8:29:5f:8c:ee:de:4b:d8:
+        a0:03:c3:3e:51:62:a6:87:34:90:80:1c:43:32:73:36:1e:f3:
+        86:27:58:68:df:d5:87:2d:72:02:76:25:79:21:a7:18:fd:c3:
+        1c:c9:a8:c7
+-----BEGIN CERTIFICATE-----
+MIIDXDCCAkSgAwIBAgIQFOtYvOcdhGy/2eOtKPZc2TANBgkqhkiG9w0BAQsFADAa
+MRgwFgYDVQQDDA9EZXh0ZXJFc2thbGFydGUwHhcNMjYwNjIxMjMzNjQ5WhcNMzYw
+NjE4MjMzNjQ5WjARMQ8wDQYDVQQDDAZzZXJ2ZXIwggEiMA0GCSqGSIb3DQEBAQUA
+A4IBDwAwggEKAoIBAQC1qcTvKa1uDuJ3VEuJOkrChLmfI9j5+4SYGxX18NjRaDzh
+nStCXwxyWuxBh4OT+l7+M4h07CAefji/zyVdg96RLXH8owXtPt4FJJVXecJy3dht
+DMZJn/QqNjCFySbrsKImWsCAnhs8Q3e6Dv5tltIzwY+gnkOABMoeCWnBpJevw+SZ
+HMSnqCc9GRlOAWI3pEj5N0owv+pw3rpa0gfLSRONngp/E934EBNdeGbvd+ApF3rO
+5hGY2NPW1Bon+IDRzio06l/DnnAC9FTlFBt9I3EwqzP5GGjRtd/LGh3q8xNYtU4H
+Tsuyi69iqOWBl1AzmtPvTRW+wvgnJInzWn3vXR7XAgMBAAGjgaYwgaMwCQYDVR0T
+BAIwADAdBgNVHQ4EFgQUmAHVUpwYrbhoi9q7xyKR1tK+cNQwVQYDVR0jBE4wTIAU
+npsEddOIKMEMBtJf+heDPKfbm6GhHqQcMBoxGDAWBgNVBAMMD0RleHRlckVza2Fs
+YXJ0ZYIUeedoClmrETTtWnHOSy97PHiGW1IwEwYDVR0lBAwwCgYIKwYBBQUHAwEw
+CwYDVR0PBAQDAgWgMA0GCSqGSIb3DQEBCwUAA4IBAQCg5Xe/1EptyMKHwtuBfPYX
+5mRJdbZvezvukcY1kUK+/CLjwQnyGrFK73Ftu4JCHeAzf2plHsvw4eB++VcmUAh4
+wbjVpyZCE0MQ0vc0BwIvR3UkO90OwJLP1NtIN+G+x8H34UBQqzmndxoSAK+GckhV
+BG1XO8bYSPUI41WrE9rBSjHCzTSLy0ARPxWoXwsuzpaRAu9X6uepZ3jN3sWyU8OE
+C5UVwfL4ysN0/LbvKLOGgQD+U4tvkEDWah9EXC7vMuwWDD1sM4Xl+7c7eZvkjJ7j
+yClfjO7eS9igA8M+UWKmhzSQgBxDMnM2HvOGJ1ho39WHLXICdiV5IacY/cMcyajH
+-----END CERTIFICATE-----
+EOF
+
+        cat << EOF > /etc/openvpn/easy-rsa/keys/server.key
+-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC1qcTvKa1uDuJ3
+VEuJOkrChLmfI9j5+4SYGxX18NjRaDzhnStCXwxyWuxBh4OT+l7+M4h07CAefji/
+zyVdg96RLXH8owXtPt4FJJVXecJy3dhtDMZJn/QqNjCFySbrsKImWsCAnhs8Q3e6
+Dv5tltIzwY+gnkOABMoeCWnBpJevw+SZHMSnqCc9GRlOAWI3pEj5N0owv+pw3rpa
+0gfLSRONngp/E934EBNdeGbvd+ApF3rO5hGY2NPW1Bon+IDRzio06l/DnnAC9FTl
+FBt9I3EwqzP5GGjRtd/LGh3q8xNYtU4HTsuyi69iqOWBl1AzmtPvTRW+wvgnJInz
+Wn3vXR7XAgMBAAECggEAQ4yCBvA3ZdIxEXANulQrklLp9qvMtX952VlQ/Cd3Z75b
+zQS1HjPbm/YFHYS3P2H8yob8+YUHmG8UyPXMjg5HxzHfzbIMtSAITF9DDMjgrfeh
+z0LNxHiuwLdvqX+XclI2qQ5bwDeKJwlrTorevn8zYD1cG7xdmw+s3Chh47hBEwCi
+riQDg/oqat6Tpg4/p8dJR8GsHILOAVGi6YcIApaUbDJDM9F6rxkSHAPh8h87c+yU
+IHyBt8rok04ziowyMokgH6L2HP1HWs/ybVWjM7FVWAmDZg6OuM73Yjsm8NI9FLWm
+NpsHIjevrgKNFDW3n2BijKScfGON0gYYxqQk2ciFqQKBgQDkdjdFiV/CDe7NyhWL
+w1Gxo+raAK+zMnUTCYCUAlLGBFQBSYySSKDVn50kFudUv6701Cak2JgNfGMdAfWe
+fpIDnlFuNs2K3w8NbR18/H7oeUDRdJgphKGtOCZvwYUWqq7GOWXKCD1m4i2V1sFE
+s18dEk3rwZ4K2t3PYzjW+mSHRQKBgQDLj3W8Yml7ec3q8gF7OjVwUQ4Uv74/yy97
+8K6QdSKlHr0gTx9U1vfOUrbsmT+LOJR8o8TalEWaczRQDsmB9CZC9xYawyT+5dwK
+6fmeNHQoTotNq1wnZeU0vGurGDhmutWJB+AET1qmGyAlhe8EdiNCVFACovUFcXcj
+ew8YTDkRawKBgFcxFt8fEsDI+H7pxVdV7/PQD22sHWJSu4PMeJoEWPrh4/2pyFB8
+D4X4KM0BQMCDd45Q+X6oez+KXXlQqiEXRTrETWe22rNJdkE1h6+P3g9zV12ZFgmi
+aOHnMCQuw1BnS9SzSznT8zs0zxkEoTZLDt3Vgo+bkWmrJkRkJelGHt/RAoGAIXh9
+S3SDE6J7kV4pkDGKB+XMAu1kQukN7bsteONJxwy+3EkmRbTzGiHPoiewoxuyjqv+
++lHXAAZhW6iSyaNzhx9JqyzbMG5rOAAw4yqMzvPbQ/IhPPksLvesXH2nCH1AD0AU
+PaEurpFXP9Q98OXb9lQWs9hHoZV+mX7qhHxEBfECgYBmCWU1okrJ0wMU/xTeliHe
+Z8gBfSzguFbn/5hUj/xKvuiULumOwX1PKZA7EBdE/IXAgmahEMX29jxcpD7qffbw
+feudmsRDGSDI9+k/5bZMCImgQl/J/ZACgMpctM59ZgB6KED11QEyyAoIplR/t68U
+Y1UTeH5NQbM7JK+2xqsehw==
+-----END PRIVATE KEY-----
+EOF
+
+        cat << EOF > /etc/openvpn/easy-rsa/keys/dh.pem
+-----BEGIN DH PARAMETERS-----
+MIIBCAKCAQEAlqgk5fQsVa3AmuWP0zNBsl9FbMhYcjOWRqV0kKPMy1rXaxW3cDo6
+CRKRhez2FDreLf0cUq0jbgjrg+cQHPCgpPKsQ2fZki3BpuJWgeZE9a1v7M2qIwWE
+byApw6x9QaYwsLc1YglbcGYciZwfD6nLjXdgdoaN5BZY8jFeRPs6wIhu0WpsfG9f
+M98r5cmjtRNrf8P16ny/SPOOxZseOY9dPvwecwhl+bOdtOmzsC7azV2Ivx4eHco3
+edWoK4+y9XFN2kLbFY3vlGH5CA88csp5obIOaR8yOlEkKUCGelJJ7dAft5pa2CZB
+c7dNIEdzJ+cAgMh35lVhMKGV/hglZtHvrwIBAg==
+-----END DH PARAMETERS-----
+EOF
+
+dos2unix /etc/openvpn/login/auth_vpn
+dos2unix /etc/openvpn/login/connect.sh
+dos2unix /etc/openvpn/login/disconnect.sh
+
+chmod 777 -R /etc/openvpn/
+chmod 755 /etc/openvpn/server.conf
+chmod 755 /etc/openvpn/server2.conf
+chmod 755 /etc/openvpn/login/connect.sh
+chmod 755 /etc/openvpn/login/disconnect.sh
+chmod 755 /etc/openvpn/login/config.sh
+chmod 755 /etc/openvpn/login/auth_vpn
+}&>/dev/null
+}
+
+#====================================================
+#   Install SlowDNS
+#====================================================
+install_slowdns (){
+echo "Installing dns..."
+{
+dnsresolverName="Cloudflare (1.1.1.1)"
+dnsresolverType="udp"
+dnsresolver="1.1.1.1:53"
+
+# Config Ssh
+sed -i 's/#AllowTcpForwarding yes/AllowTcpForwarding yes/g' /etc/ssh/sshd_config
+
+# SET DNSTT
+export DNSDIR=/etc/.dnsquest
+export DNSCONFIG=/root/.dns
+mkdir -m 777 $DNSDIR
+mkdir -m 777 $DNSCONFIG
+
+# BUILD DNSTT SERVER
+cd $DNSDIR/dnstt/dnstt-server
+wget -O dnstt-server "https://powerbtr.online/sabrinavpn/slowdns/xxxxx/dnstt-server"
+chmod +x dnstt-server
+wget -O dnstt-client "https://powerbtr.online/sabrinavpn/slowdns/xxxxx/dnstt-client"
+chmod +x dnstt-client
+
+./dnstt-server -gen-key -privkey-file server.key -pubkey-file server.pub
+cp server.key server.pub $DNSCONFIG
+cp dnstt-server $DNSDIR
+
+# BUILD DNSTT CLIENT
+cd $DNSDIR/dnstt/dnstt-client
+cp dnstt-client $DNSDIR
+
+#Source
+echo "
+hostname=$DOMAIN
+domain=$NS
+privkey=`cat /root/.dns/server.key`
+pubkey=`cat /root/.dns/server.pub`
+os=debian
+dnsresolvertype=$dnsresolverType
+dnsresolver=$dnsresolver" >> $DNSCONFIG/config
+secretkey='server'
+
+#API Details
+wget -O /etc/authentication.sh "https://powerbtr.online/sabrinavpn/authentication.sh"
+
+# Cron job for authentication check
+cat > /etc/cron.d/account <<EOF
+* * * * * root bash /etc/authentication.sh
+EOF
+chmod 644 /etc/cron.d/account
+
+# Save server info
+cat > /root/.web/$secretkey.txt <<EOF
+Hi! this is your server information, Happy Surfing!
+
+IP : $server_ip
+Hostname: $DOMAIN
+
+-----------------------
+SSH DETAILS
+-----------------------
+SSH : 22
+SSH SSL : 445
+DROPBEAR : 442
+DROPBEAR SSL : 446
+
+-----------------------
+HYSTERIA DETAILS
+-----------------------
+HYSTERIA UDP : 5666, 20000 - 50000
+OBFS: $OBFS
+AUTH_STR: username:password
+
+-----------------------
+PROXY DETAILS
+-----------------------
+SQUID : 8080
+HTTP/SOCKS : 80, 8000, 8001, 8002
+
+-----------------------
+SLOWDNS DETAILS
+-----------------------
+DNS URL : $NS
+SSH via DNS : 442
+DNS RESOLVER : $dnsresolverName
+DNS PUBLIC KEY : $(cat /root/.dns/server.pub)
+
+-----------------------
+
+FB Page : https://www.facebook.com/mohammad.abdula24
+Whatsapp Contact: https://wa.link/sgmw64
+EOF
+
+#install client-sldns.service
+cat > /etc/systemd/system/client-sldns.service << END
+[Unit]
+Description=Client SlowDNS By HideSSH
+Documentation=https://hidessh.com
+After=network.target nss-lookup.target
+
+[Service]
+Type=simple
+User=root
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=/etc/.dnsquest/dnstt-client -udp 1.1.1.1:53 --pubkey-file /root/.dns/server.pub $NS 127.0.0.1:2222
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+END
+
+#install server-sldns.service
+cat > /etc/systemd/system/server-sldns.service << END
+[Unit]
+Description=Server SlowDNS By HideSSH
+Documentation=https://hidessh.com
+After=network.target nss-lookup.target
+
+[Service]
+Type=simple
+User=root
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=/etc/.dnsquest/dnstt-server -udp :5300 -privkey-file /root/.dns/server.key $NS 127.0.0.1:442
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+END
+
+#permission service slowdns
+chmod +x /etc/systemd/system/client-sldns.service
+chmod +x /etc/systemd/system/server-sldns.service
+
+systemctl daemon-reload
+systemctl enable client-sldns
+systemctl enable server-sldns
+systemctl start client-sldns
+systemctl start server-sldns
+
+} &>/dev/null
+}
+
+#====================================================
+#   Install Firewall & Iptables
+#====================================================
+install_firewall_kvm() {
+clear
+# --- Enable IP forwarding & disable rp_filter (no duplicates) ---
+grep -qxF "net.ipv4.ip_forward=1" /etc/sysctl.conf || echo "net.ipv4.ip_forward=1" >> /etc/sysctl.conf
+grep -qxF "net.ipv4.conf.all.rp_filter=0" /etc/sysctl.conf || echo "net.ipv4.conf.all.rp_filter=0" >> /etc/sysctl.conf
+grep -qxF "net.ipv4.conf.${server_interface}.rp_filter=0" /etc/sysctl.conf || echo "net.ipv4.conf.${server_interface}.rp_filter=0" >> /etc/sysctl.conf
+sysctl -p
+
+# --- NAT rules for UDP traffic ---
+iptables -t nat -C PREROUTING -i "$server_interface" -p udp --dport 10000:50000 -j DNAT --to-destination :5666 2>/dev/null || iptables -t nat -A PREROUTING -i "$server_interface" -p udp --dport 10000:50000 -j DNAT --to-destination :5666
+
+iptables -t nat -C POSTROUTING -s 10.20.0.0/22 -o "$server_interface" -j SNAT --to-source "$server_ip" 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.20.0.0/22 -o "$server_interface" -j SNAT --to-source "$server_ip"
+iptables -t nat -C POSTROUTING -s 10.30.0.0/22 -o "$server_interface" -j SNAT --to-source "$server_ip" 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.30.0.0/22 -o "$server_interface" -j SNAT --to-source "$server_ip"
+
+# --- UDP flood protection ---
+iptables -C INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --update --seconds 30 --hitcount 10 --name DEFAULT --mask 255.255.255.255 --rsource -j DROP 2>/dev/null || iptables -A INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --update --seconds 30 --hitcount 10 --name DEFAULT --mask 255.255.255.255 --rsource -j DROP
+iptables -C INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --set --name DEFAULT --mask 255.255.255.255 --rsource 2>/dev/null || iptables -A INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --set --name DEFAULT --mask 255.255.255.255 --rsource
+
+# --- Ensure SSH port 22 is open ---
+iptables -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 22 -j ACCEPT
+
+# --- DNS redirection ---
+iptables -C INPUT -p udp --dport 5300 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 5300 -j ACCEPT
+iptables -t nat -C PREROUTING -i "$server_interface" -p udp --dport 53 -j REDIRECT --to-ports 5300 2>/dev/null || iptables -t nat -I PREROUTING -i "$server_interface" -p udp --dport 53 -j REDIRECT --to-ports 5300
+
+if command -v ip6tables >/dev/null 2>&1; then
+ip6tables -C INPUT -p udp --dport 5300 -j ACCEPT 2>/dev/null || ip6tables -I INPUT -p udp --dport 5300 -j ACCEPT
+ip6tables -t nat -C PREROUTING -i "$server_interface" -p udp --dport 53 -j REDIRECT --to-ports 5300 2>/dev/null || ip6tables -t nat -I PREROUTING -i "$server_interface" -p udp --dport 53 -j REDIRECT --to-ports 5300
+fi
+
+# --- Persist iptables rules ---
+export DEBIAN_FRONTEND=noninteractive
+apt-get install -yq netfilter-persistent iptables-persistent
+netfilter-persistent save
+netfilter-persistent reload
+
+# --- Increase file descriptor limits globally (no duplicates) ---
+sed -i '/^\*\ *soft\ *nofile/d' /etc/security/limits.conf
+sed -i '/^\*\ *hard\ *nofile/d' /etc/security/limits.conf
+echo '* soft nofile 65536' >> /etc/security/limits.conf
+echo '* hard nofile 65536' >> /etc/security/limits.conf
+
+sed -i '/^DefaultLimitNOFILE/d' /etc/systemd/system.conf
+echo 'DefaultLimitNOFILE=65536' >> /etc/systemd/system.conf
+
+sed -i '/^DefaultLimitNOFILE/d' /etc/systemd/user.conf
+echo 'DefaultLimitNOFILE=65536' >> /etc/systemd/user.conf
+
+systemctl daemon-reexec
+echo "[INFO] Firewall setup completed"
+}
+
+#====================================================
+#   Install Stunnel & Dropbear
+#====================================================
+install_stunnel() {
+  {
+cd /etc/stunnel/ || exit
+
+cat <<'EOF' > stunnel.pem
+-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQClmgCdm7RB2VWK
+wfH8HO/T9bxEddWDsB3fJKpM/tiVMt4s/WMdGJtFdRlxzUb03u+HT6t00sLlZ78g
+ngjxLpJGFpHAGdVf9vACBtrxv5qcrG5gd8k7MJ+FtMTcjeQm8kVRyIW7cOWxlpGY
+6jringYZ6NcRTrh/OlxIHKdsLI9ddcekbYGyZVTm1wd22HVG+07PH/AeyY78O2+Z
+tbjxGTFRSYt3jUaFeUmWNtxqWnR4MPmC+6iKvUKisV27P89g8v8CiZynAAWRJ0+A
+qp+PWxwHi/iJ501WdLspeo8VkXIb3PivyIKC356m+yuuibD2uqwLZ2//afup84Qu
+pRtgW/PbAgMBAAECggEAVo/efIQUQEtrlIF2jRNPJZuQ0rRJbHGV27tdrauU6MBT
+NG8q7N2c5DymlT75NSyHRlKVzBYTPDjzxgf1oqR2X16Sxzh5uZTpthWBQtal6fmU
+JKbYsDDlYc2xDZy5wsXnCC3qAaWs2xxadPUS3Lw/cjGsoeZlOFP4QtV/imLseaws
+7r4KZE7SVO8dF8Xtcy304Bd7UsKClnbCrGsABUF/rqA8g34o7yrpo9XqcwbF5ihQ
+TbnB0Ns8Bz30pjgGjJZTdTL3eskP9qMJWo/JM76kSaJWReoXTws4DlQHxO29z3eK
+zKdxieXaBGMwFnv23JvXKJ5eAnxzqsL6a+SuNPPN4QKBgQDQhisSDdjUJWy0DLnJ
+/HjtsnQyfl0efOqAlUEir8r5IdzDTtAEcW6GwPj1rIOm79ZeyysT1pGN6eulzS1i
+6lz6/c5uHA9Z+7LT48ZaQjmKF06ItdfHI9ytoXaaQPMqW7NnyOFxCcTHBabmwQ+E
+QZDFkM6vVXL37Sz4JyxuIwCNMQKBgQDLThgKi+L3ps7y1dWayj+Z0tutK2JGDww7
+6Ze6lD5gmRAURd0crIF8IEQMpvKlxQwkhqR4vEsdkiFFJQAaD+qZ9XQOkWSGXvKP
+A/yzk0Xu3qL29ZqX+3CYVjkDbtVOLQC9TBG60IFZW79K/Zp6PhHkO8w6l+CBR+yR
+X4+8x1ReywKBgQCfSg52wSski94pABugh4OdGBgZRlw94PCF/v390En92/c3Hupa
+qofi2mCT0w/Sox2f1hV3Fw6jWNDRHBYSnLMgbGeXx0mW1GX75OBtrG8l5L3yQu6t
+SeDWpiPim8DlV52Jp3NHlU3DNrcTSOFgh3Fe6kpot56Wc5BJlCsliwlt0QKBgEol
+u0LtbePgpI2QS41ewf96FcB8mCTxDAc11K6prm5QpLqgGFqC197LbcYnhUvMJ/eS
+W53lHog0aYnsSrM2pttr194QTNds/Y4HaDyeM91AubLUNIPFonUMzVJhM86FP0XK
+3pSBwwsyGPxirdpzlNbmsD+WcLz13GPQtH2nPTAtAoGAVloDEEjfj5gnZzEWTK5k
+4oYWGlwySfcfbt8EnkY+B77UVeZxWnxpVC9PhsPNI1MTNET+CRqxNZzxWo3jVuz1
+HtKSizJpaYQ6iarP4EvUdFxHBzjHX6WLahTgUq90YNaxQbXz51ARpid8sFbz1f37
+jgjgxgxbitApzno0E2Pq/Kg=
+-----END PRIVATE KEY-----
+-----BEGIN CERTIFICATE-----
+MIIDRTCCAi2gAwIBAgIUOvs3vdjcBtCLww52CggSlAKafDkwDQYJKoZIhvcNAQEL
+BQAwMjEQMA4GA1UEAwwHS29ielZQTjERMA8GA1UECgwIS29iZUtvYnoxCzAJBgNV
+BAYTAlBIMB4XDTIxMDcwNzA1MzQwN1oXDTMxMDcwNTA1MzQwN1owMjEQMA4GA1UE
+AwwHS29ielZQTjERMA8GA1UECgwIS29iZUtvYnoxCzAJBgNVBAYTAlBIMIIBIjAN
+BgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApZoAnZu0QdlVisHx/Bzv0/W8RHXV
+g7Ad3ySqTP7YlTLeLP1jHRibRXUZcc1G9N7vh0+rdNLC5We/IJ4I8S6SRhaRwBnV
+X/bwAgba8b+anKxuYHfJOzCfhbTE3I3kJvJFUciFu3DlsZaRmOo64p4GGejXEU64
+fzpcSBynbCyPXXXHpG2BsmVU5tcHdth1RvtOzx/wHsmO/DtvmbW48RkxUUmLd41G
+hXlJljbcalp0eDD5gvuoir1CorFduz/PYPL/AomcpwAFkSdPgKqfj1scB4v4iedN
+VnS7KXqPFZFyG9z4r8iCgt+epvsrromw9rqsC2dv/2n7qfOELqUbYFvz2wIDAQAB
+o1MwUTAdBgNVHQ4EFgQUcKFL6tckon2uS3xGrpe1Zpa68VEwHwYDVR0jBBgwFoAU
+cKFL6tckon2uS3xGrpe1Zpa68VEwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0B
+AQsFAAOCAQEAYQP0S67eoJWpAMavayS7NjK+6KMJtlmL8eot/3RKPLleOjEuCdLY
+QvrP0Tl3M5gGt+I6WO7r+HKT2PuCN8BshIob8OGAEkuQ/YKEg9QyvmSm2XbPVBaG
+RRFjvxFyeL4gtDlqb9hea62tep7+gCkeiccyp8+lmnS32rRtFa7PovmK5pUjkDOr
+dpvCQlKoCRjZ/+OfUaanzYQSDrxdTSN8RtJhCZtd45QbxEXzHTEaICXLuXL6cmv7
+tMuhgUoefS17gv1jqj/C9+6ogMVa+U7QqOvL5A7hbevHdF/k/TMn+qx4UdhrbL5Q
+enL3UGT+BhRAPiA1I5CcG29RqjCzQoaCNg==
+-----END CERTIFICATE-----
+EOF
+
+cat <<EOF > /etc/stunnel/stunnel.conf
+debug = 0
+output = /tmp/stunnel.log
+cert = /etc/stunnel/stunnel.pem
+
+[openvpn-tcp]
+connect = PORT_TCP
+accept = PORT_SSL
+
+[openvpn-udp]
+connect = PORT_UDP
+accept = 444
+
+[ssh]
+connect = 22
+accept = 445
+
+[dropbear]
+connect = 442
+accept = 446
+EOF
+
+sed -i "s|PORT_TCP|$PORT_TCP|g" /etc/stunnel/stunnel.conf
+sed -i "s|PORT_UDP|$PORT_UDP|g" /etc/stunnel/stunnel.conf
+sed -i "s|PORT_SSL|$PORT_SSL|g" /etc/stunnel/stunnel.conf
+
+# Configure stunnel4
+cat <<EOF > /etc/default/stunnel4
+ENABLED=1
+FILES="/etc/stunnel/*.conf"
+OPTIONS=""
+PPP_RESTART=0
+RLIMITS=""
+EOF
+
+chmod 644 /etc/default/stunnel4
+echo "/bin/false" >> /etc/shells
+useradd -p $(openssl passwd -1 debian) debian -ou 0 -g 0
+sudo service stunnel4 restart
+  } &>/dev/null
+}
+
+#====================================================
+#   Finalize Server Setup
+#====================================================
+install_rclocal() {
+    {
+sed -i 's/Listen 80/Listen 81/g' /etc/apache2/ports.conf
+
+systemctl restart apache2
+systemctl restart stunnel4
+systemctl restart hysteria-server
+systemctl enable openvpn@server.service
+systemctl start openvpn@server.service
+systemctl enable openvpn@server2.service
+systemctl start openvpn@server2.service
+
+# Create rc.local script
+wget -O /etc/systemd/system/dexter.service "https://powerbtr.online/sabrinavpn/authentication/dexter.service"
+
+echo '#!/bin/sh -e
+iptables-restore < /etc/iptables_rules.v4
+ip6tables-restore < /etc/iptables_rules.v6
+sysctl -p
+service stunnel4 restart
+systemctl restart openvpn@server.service
+systemctl restart openvpn@server2.service
+systemctl restart hysteria-server.service
+screen -dmS socks python /etc/socks-ssh.py 8000
+screen -dmS socks python /etc/socks-ws-ssh.py 8001
+screen -dmS socks python /etc/socks-ws-ssl.py 8002
+ps x | grep 'udpvpn' | grep -v 'grep' || screen -dmS udpvpn /usr/bin/badvpn-udpgw --listen-addr 127.0.0.1:7300 --max-clients 10000 --max-connections-for-client 10 --client-socket-sndbuf 10000
+screen -dmS webinfo php -S 0.0.0.0:5623 -t /root/.web/
+bash /etc/.monitor aio
+exit 0' >> /etc/rc.local
+
+sudo chmod +x /etc/rc.local
+systemctl daemon-reload
+systemctl enable hysteria-server.service
+systemctl restart hysteria-server.service
+sudo systemctl enable dexter
+sudo systemctl start dexter.service
+
+cat <<EOF > /root/.web/index.php
+Made with love by: MediatekVpn Developer...
+EOF
+
+cat <<EOF > /root/.ports
+tcp_port=TCP_PORT
+udp_port=UDP_PORT
+socket_port=80
+squid_port=8080
+hysteria_port=5666
+ssh_port=22
+dropbear_port=442
+slowdns_port=2222
+tcp_ssl_port=PORT_SSL
+udp_ssl_port=444
+EOF
+
+sed -i "s|TCP_PORT|$PORT_TCP|g" /root/.ports
+sed -i "s|UDP_PORT|$PORT_UDP|g" /root/.ports
+sed -i "s|PORT_SSL|$PORT_SSL|g" /root/.ports
+  }&>/dev/null
+}
+
+#====================================================
+#   Start Services
+#====================================================
+start_service() {
+    clear
+    echo 'Starting..'
+    {
+# Define the jobs we need
+jobs=$(cat <<'EOF'
+* * * * * pgrep -x stunnel4 >/dev/null || /etc/init.d/stunnel4 restart
+* * * * * /bin/bash /etc/.ws >/dev/null 2>&1
+* * * * * /bin/bash /etc/.hysteria >/dev/null 2>&1
+* * * * * /bin/bash /etc/.monitor aio >/dev/null 2>&1
+EOF
+)
+
+# Merge with existing crontab but avoid duplicates
+(crontab -l 2>/dev/null; echo "$jobs") | sort -u | crontab -
+
+# Restart cron safely
+systemctl restart cron || service cron restart
+} &>/dev/null
+
+# Wipe history
+history -c
+history -w
+rm -f /root/.bash_history /usr/local/etc/.system
+sleep 10
+reboot
+}
+
+#====================================================
+#   Main Execution
+#====================================================
+server_ip=$(curl -s ipinfo.io/ip)
+server_interface=$(ip route get 8.8.8.8 | awk '{print $5; exit}')
+serverVersion=$(awk -F'=' '/^VERSION_ID=/{gsub(/"/,""); print tolower($2)}' /etc/*-release)
+
+install_sudo
+install_require
+install_hysteria
+installBBR
+install_squid
+install_openvpn
+install_slowdns
+install_firewall_kvm
+install_stunnel
+install_rclocal
+start_service

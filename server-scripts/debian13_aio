@@ -1,0 +1,1036 @@
+
+
+#---------------[ Timezone ]-------------------------
+timedatectl set-timezone Asia/Manila
+
+#====================================================
+#   Install Sudo & User
+#====================================================
+create_admin_user() {
+    if id "$SYS_ADMIN_USER" &>/dev/null; then
+        echo "User $SYS_ADMIN_USER already exists."
+    else
+        useradd -m "$SYS_ADMIN_USER"
+        echo "$SYS_ADMIN_USER:$SYS_ADMIN_PASS" | chpasswd
+        usermod -aG sudo "$SYS_ADMIN_USER"
+
+        sed -i 's/#PermitRootLogin yes/PermitRootLogin no/g' /etc/ssh/sshd_config
+        sed -i 's/PermitRootLogin yes/PermitRootLogin no/g' /etc/ssh/sshd_config
+        echo "AllowGroups $SYS_ADMIN_USER" >> /etc/ssh/sshd_config
+        systemctl restart ssh
+    fi
+}
+
+#====================================================
+#   Install Requirements
+#====================================================
+install_require() {
+    clear
+    echo "[INFO] Installing dependencies (Debian 13 Only)..."
+
+    if [ -f /etc/os-release ]; then
+        . /etc/os-release
+        if [ "$ID" != "debian" ] || [ "$(echo "$VERSION_ID" | cut -d. -f1)" != "13" ]; then
+            echo "[ERROR] This script only supports Debian 13."
+            return 1
+        fi
+    else
+        echo "[ERROR] Cannot detect OS version."
+        return 1
+    fi
+
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    export DEBIAN_FRONTEND=noninteractive
+
+    apt-get update -qq
+
+    PACKAGES_COMMON=(
+        curl wget gnupg2 apt-transport-https ca-certificates lsb-release
+        cron python3 python3-pip python3-minimal libpython3-stdlib
+        iptables netcat-openbsd httpie php neofetch vnstat php-mysql
+        screen squid stunnel4 dropbear gnutls-bin
+        dos2unix nano unzip jq virt-what net-tools
+        mlocate dh-make libaudit-dev build-essential fail2ban
+        default-mysql-client iptables-persistent netfilter-persistent
+    )
+
+    for pkg in "${PACKAGES_COMMON[@]}"; do
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$pkg" || true
+    done
+
+    CODENAME="trixie"
+    curl -fsSL https://packages.openvpn.net/packages-repo.gpg | gpg --dearmor -o /usr/share/keyrings/openvpn.gpg
+    echo "deb [signed-by=/usr/share/keyrings/openvpn.gpg] https://packages.openvpn.net/openvpn3/debian $CODENAME main" > /etc/apt/sources.list.d/openvpn.list
+
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends --allow-downgrades --allow-change-held-packages openvpn
+
+    {
+        systemctl stop firewalld nftables ufw 2>/dev/null || true
+        systemctl disable firewalld nftables ufw 2>/dev/null || true
+
+        touch /var/spool/cron/crontabs/root
+        chmod 600 /var/spool/cron/crontabs/root
+        systemctl enable --now cron
+
+        mkdir -p /usr/local/bin /usr/local/var/run /root/.web
+        chmod 777 /root/.web
+
+        systemctl stop ssh.socket >/dev/null 2>&1 || true
+        systemctl disable ssh.socket >/dev/null 2>&1 || true
+        systemctl enable ssh.service
+
+        sed -i '/^#\?AddressFamily/d' /etc/ssh/sshd_config
+        echo "AddressFamily any" >> /etc/ssh/sshd_config
+        sed -i '/^#\?ListenAddress/d' /etc/ssh/sshd_config
+        echo "ListenAddress 0.0.0.0" >> /etc/ssh/sshd_config
+        echo "ListenAddress ::" >> /etc/ssh/sshd_config
+
+        mkdir -p /etc/systemd/system/ssh.service.d
+        cat > /etc/systemd/system/ssh.service.d/override.conf <<EOF
+[Service]
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=0
+EOF
+
+        cat > /etc/default/dropbear <<EOF
+NO_START=0
+DROPBEAR_PORT=442
+DROPBEAR_EXTRA_ARGS=
+DROPBEAR_BANNER="/etc/banner"
+DROPBEAR_RECEIVE_WINDOW=65536
+EOF
+
+        mkdir -p /etc/systemd/system/dropbear.service.d
+        cat > /etc/systemd/system/dropbear.service.d/override.conf <<EOF
+[Service]
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=0
+EOF
+
+        wget -q -O /etc/banner "$BASE_URL/SshBanner"
+        chmod 644 /etc/banner
+
+        systemctl daemon-reload
+        systemctl enable ssh dropbear
+        systemctl restart ssh dropbear
+    } &>/dev/null
+}
+
+# ==========================================
+# HYSTERIA SETUP
+# ==========================================
+install_hysteria(){
+    clear
+wget -N --no-check-certificate -q -O ~/install_server.sh $BASE_URL/install_server.sh; chmod +x ~/install_server.sh; ./install_server.sh --version v1.3.5
+
+rm -f /etc/hysteria/config.json
+
+echo '{
+  "listen": ":5666",
+  "cert": "/etc/openvpn/easy-rsa/keys/server.crt",
+  "key": "/etc/openvpn/easy-rsa/keys/server.key",
+  "up_mbps": 100,
+  "down_mbps": 100,
+  "disable_udp": false,
+  "obfs": "mediatekvpn",
+  "auth": {
+    "mode": "external",
+    "config": {
+    "cmd": "./.auth.sh"
+    }
+  },
+  "prometheus_listen": ":5665",
+  "recv_window_conn": 107374182400,
+  "recv_window_client": 13421772800
+}
+' >> /etc/hysteria/config.json
+
+sed -i "s|mediatekvpn|$OBFS|g" /etc/hysteria/config.json
+
+cat <<"EOM" >/etc/hysteria/.auth.sh
+#!/bin/bash
+. /etc/openvpn/login/config.sh
+
+if [ $# -ne 4 ]; then
+    echo "invalid number of arguments"
+    exit 1
+fi
+
+ADDR=$1
+AUTH=$2
+SEND=$3
+RECV=$4
+
+USERNAME=$(echo "$AUTH" | cut -d ":" -f 1)
+PASSWORD=$(echo "$AUTH" | cut -d ":" -f 2)
+
+Query="SELECT user_name FROM users WHERE user_name='$USERNAME' AND auth_vpn=md5('$PASSWORD') AND is_freeze='0' AND duration > 0"
+username=`mysql -u $USER -p$PASS -D $DB -h $HOST -sN -e "$Query"`
+[ "$username" != '' ] && [ "$username" = "$USERNAME" ] && echo "user : $username" && echo 'authentication ok.' && exit 0 || echo 'Authentication failed.'; exit 1
+EOM
+
+chmod 755 /etc/hysteria/config.json
+chmod 755 /etc/hysteria/.auth.sh
+sysctl -w net.core.rmem_max=16777216
+sysctl -w net.core.wmem_max=16777216
+    systemctl restart hysteria-server || echo "Hysteria Check: Service might not be installed yet."
+}
+
+#====================================================
+#   Install BBR
+#====================================================
+installBBR() {
+    echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
+    echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+    sysctl -p
+    
+    apt install -y linux-image-amd64
+    grub-set-default 0
+    echo "tcp_bbr" >> /etc/modules-load.d/modules.conf
+    INSTALL_BBR=true
+}
+
+#====================================================
+#   Install Squid Proxy
+#===================================================
+install_squid(){
+    echo 'Installing Squid Proxy...'
+    
+    # Install native package
+    apt install -y squid
+    
+    # Configure
+    cd /etc/squid/
+    [ -f squid.conf ] && mv squid.conf squid.conf.bak
+    
+    echo "acl Firenet dst $SERVER_IP" >> squid.conf
+    cat <<EOF >> squid.conf
+http_port 8080
+http_port 8181
+visible_hostname Proxy
+acl PURGE method PURGE
+acl HEAD method HEAD
+acl POST method POST
+acl GET method GET
+acl CONNECT method CONNECT
+http_access allow Firenet
+http_reply_access allow all
+http_access deny all
+icp_access allow all
+always_direct allow all
+visible_hostname Dexter-Proxy
+error_directory /usr/share/squid/errors/English
+EOF
+
+    # Custom Error Page
+    cd /usr/share/squid/errors/English
+    if [ -f ERR_INVALID_URL ]; then rm ERR_INVALID_URL; fi
+    cat <<EOF > ERR_INVALID_URL
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>SECURE PROXY</title><style>body{font-family: sans-serif; background-color: #222; color: #fff; text-align: center; padding-top: 50px;}</style></head><body><h1>SECURE PROXY</h1><p>SERVER ACTIVE</p></body></html>
+EOF
+    chmod 755 *
+    systemctl restart squid
+
+cd /etc
+wget -q "$BASE_URL/socks.py" -O /etc/socks.py
+dos2unix /etc/socks.py
+chmod +x /etc/socks.py
+
+cat >/etc/systemd/system/socks.service <<'EOF'
+[Unit]
+Description=Python WS Proxy
+After=network.target
+[Service]
+ExecStart=/usr/bin/python3 /etc/socks.py
+Restart=always
+User=root
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable socks
+systemctl restart socks
+
+wget "$BASE_URL/socks-ssh.py" -O /etc/socks-ssh.py
+wget "$BASE_URL/socks-ws-ssh.py" -O /etc/socks-ws-ssh.py
+wget "$BASE_URL/socks-ws-ssl.py" -O /etc/socks-ws-ssl.py
+wget "$BASE_URL/monitorz" -O /etc/.monitor
+wget "$BASE_URL/debian13/ws" -O /etc/.ws
+wget "$BASE_URL/debian13/hysteria" -O /etc/.hysteria
+
+dos2unix /etc/socks-ws-ssl.py
+chmod +x /etc/socks-ws-ssl.py
+dos2unix /etc/socks-ws-ssh.py
+chmod +x /etc/socks-ws-ssh.py
+dos2unix /etc/socks-ssh.py
+chmod +x /etc/socks-ssh.py
+sudo dos2unix /etc/.monitor
+chmod +x /etc/.monitor
+chmod +x /etc/.ws
+chmod +x /etc/.hysteria
+}
+
+create_db_configs() {
+    # 1. Create /etc/openvpn/login/config.sh
+    mkdir -p /etc/openvpn/login
+    cat <<EOF >/etc/openvpn/login/config.sh
+#!/bin/bash
+HOST='$HOST'
+USER='$USER'
+PASS='$PASS'
+DB='$DBNAME'
+EOF
+
+    # 2. Create /root/.db-base AND /etc/.db-base
+    # We define BOTH variable styles ($USER and $DB_USER) so your script always works
+    cat <<EOF > /root/.db-base
+HOST='$HOST'
+USER='$USER'
+PASS='$PASS'
+DB='$DBNAME'
+DB_HOST='$HOST'
+DB_USER='$USER'
+DB_PASS='$PASS'
+DB_NAME='$DBNAME'
+EOF
+ cp /root/.db-base /etc/.db-base
+}
+
+#====================================================
+#   Install OpenVPN
+#====================================================
+install_openvpn()
+{
+    {
+    # 1. Directory Setup
+    mkdir -p /etc/openvpn/easy-rsa/keys /etc/openvpn/login /etc/openvpn/server /var/www/html/stat
+    touch /etc/openvpn/server.conf /etc/openvpn/server2.conf
+    
+    # 2. Systemd Resolved Fix
+    echo -e "DNS=1.1.1.1\nDNSStubListener=no" >> /etc/systemd/resolved.conf
+
+    # 3. OpenVPN UDP Configuration (server.conf)
+cat <<EOF > /etc/openvpn/server.conf
+port PORT_UDP
+proto udp
+dev tun
+server 10.20.0.0 255.255.0.0
+max-clients 5000
+ca /etc/openvpn/easy-rsa/keys/ca.crt
+cert /etc/openvpn/easy-rsa/keys/server.crt
+key /etc/openvpn/easy-rsa/keys/server.key
+dh none
+tls-server
+tls-version-min 1.2
+auth SHA256
+cipher AES-128-GCM
+data-ciphers AES-128-GCM:AES-256-GCM:AES-128-CBC
+data-ciphers-fallback AES-128-CBC
+keepalive 10 120
+persist-key
+persist-tun
+user nobody
+group nogroup
+client-to-client
+duplicate-cn
+verify-client-cert none
+username-as-common-name
+script-security 3
+auth-user-pass-verify "/etc/openvpn/login/auth_vpn" via-env
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS 8.8.8.8"
+push "dhcp-option DNS 8.8.4.4"
+log /etc/openvpn/server/udpserver.log
+status /etc/openvpn/server/udpclient.log
+verb 3
+client-connect /etc/openvpn/login/connect.sh
+client-disconnect /etc/openvpn/login/disconnect.sh
+EOF
+
+cat <<EOF > /etc/openvpn/server2.conf
+port PORT_TCP
+proto tcp
+dev tun
+server 10.30.0.0 255.255.255.0
+max-clients 5000
+ca /etc/openvpn/easy-rsa/keys/ca.crt
+cert /etc/openvpn/easy-rsa/keys/server.crt
+key /etc/openvpn/easy-rsa/keys/server.key
+dh none
+tls-server
+tls-version-min 1.2
+cipher AES-128-CBC
+auth SHA256
+data-ciphers AES-128-CBC:AES-256-GCM:AES-128-GCM
+data-ciphers-fallback AES-128-CBC
+keepalive 10 120
+persist-key
+persist-tun
+user nobody
+group nogroup
+client-to-client
+duplicate-cn
+username-as-common-name
+script-security 3
+auth-user-pass-verify "/etc/openvpn/login/auth_vpn" via-env
+verify-client-cert none
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS 8.8.8.8"
+push "dhcp-option DNS 8.8.4.4"
+log /etc/openvpn/server/tcpserver.log
+status /etc/openvpn/server/tcpclient.log
+verb 3
+client-connect /etc/openvpn/login/connect.sh
+client-disconnect /etc/openvpn/login/disconnect.sh
+EOF
+
+sed -i "s|PORT_UDP|$PORT_UDP|g" /etc/openvpn/server.conf
+sed -i "s|PORT_TCP|$PORT_TCP|g" /etc/openvpn/server2.conf
+
+wget -O /etc/openvpn/login/auth_vpn "$BASE_URL/debian13/auth_vpn"
+wget -O /etc/openvpn/login/connect.sh "$BASE_URL/debian13/connect.sh"
+wget -O /etc/openvpn/login/disconnect.sh "$BASE_URL/debian13/disconnect.sh"
+
+sed -i "s|SERVER_IP|$SERVER_IP|g" /etc/openvpn/login/connect.sh
+sed -i "s|SERVER_IP|$SERVER_IP|g" /etc/openvpn/login/disconnect.sh
+
+cat << EOF > /etc/openvpn/easy-rsa/keys/ca.crt
+-----BEGIN CERTIFICATE-----
+MIIDVzCCAj+gAwIBAgIUeedoClmrETTtWnHOSy97PHiGW1IwDQYJKoZIhvcNAQEL
+BQAwGjEYMBYGA1UEAwwPRGV4dGVyRXNrYWxhcnRlMB4XDTI2MDYyMTIzMzIyN1oX
+DTM2MDYxODIzMzIyN1owGjEYMBYGA1UEAwwPRGV4dGVyRXNrYWxhcnRlMIIBIjAN
+BgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsawKcuLFcXdkqA6eHNc+sUyIBy8a
+yc0MAxz3JbFsDgDfbcV1LUUAMx7vKLD7hD9sPsavai0yQ8d+aQ+bwYBCLExUMDk/
+tgFX6T4qJ+YFhOW+FCqYTtCLBNKmoeIRdQos0/7SQj9HvOhWTWy1ctNiOaG4FeMH
+G/jI96gt7WO5/9iaeZUyMFglso1horhx1f9wnB9Nbn4ry1BO8IwU4CiTCxHApygc
+fd7Q3fwOOSCyOKwyX0bJ6Qaf/5az59WsOSWv5FyC8LpQunwZ1FwpSsk1Pv7Bc+w+
+gJHBoWCv9yzqfiTLrFe7DmYXv/cuToM/oScvpftC26NhHCGvykqpcKCGxwIDAQAB
+o4GUMIGRMAwGA1UdEwQFMAMBAf8wHQYDVR0OBBYEFJ6bBHXTiCjBDAbSX/oXgzyn
+25uhMFUGA1UdIwROMEyAFJ6bBHXTiCjBDAbSX/oXgzyn25uhoR6kHDAaMRgwFgYD
+VQQDDA9EZXh0ZXJFc2thbGFydGWCFHnnaApZqxE07Vpxzksvezx4hltSMAsGA1Ud
+DwQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAQEAQBlg0xmiie18jV7F7ih+CZ7xbYKY
+UUuorr006bxw8TJ0gYKZj/Ls2FnZTvf61dURgD6KsyP/NSFrg98Bq9Cw8frTyqfD
+Cu7+j6gy3v3PJulqg91bmmDZVS9XLyKnpx1nR9zBK0g9/E+WR9AJKE9LSqVjjiup
+Rp7rJ5fJjLcd4nKGqV8sUHBwkDctA4soACvN+DmnlPlv3WT5gagczNtCS/rGwpMQ
+tbiSf9A6xBUyJngXxvxhStlsmSH1Lt1JwEWAyi/ftRGqpHqgB3CP3D+65t4M91lo
+OmgWG072eCecWNWMIQZNWzwJTPCKp/V6BfWVr34RBKcS5xdxZF5U4alIdA==
+-----END CERTIFICATE-----
+EOF
+
+        cat << EOF > /etc/openvpn/easy-rsa/keys/server.crt
+Certificate:
+    Data:
+        Version: 3 (0x2)
+        Serial Number:
+            14:eb:58:bc:e7:1d:84:6c:bf:d9:e3:ad:28:f6:5c:d9
+        Signature Algorithm: sha256WithRSAEncryption
+        Issuer: CN=DexterEskalarte
+        Validity
+            Not Before: Jun 21 23:36:49 2026 GMT
+            Not After : Jun 18 23:36:49 2036 GMT
+        Subject: CN=server
+        Subject Public Key Info:
+            Public Key Algorithm: rsaEncryption
+                Public-Key: (2048 bit)
+                Modulus:
+                    00:b5:a9:c4:ef:29:ad:6e:0e:e2:77:54:4b:89:3a:
+                    4a:c2:84:b9:9f:23:d8:f9:fb:84:98:1b:15:f5:f0:
+                    d8:d1:68:3c:e1:9d:2b:42:5f:0c:72:5a:ec:41:87:
+                    83:93:fa:5e:fe:33:88:74:ec:20:1e:7e:38:bf:cf:
+                    25:5d:83:de:91:2d:71:fc:a3:05:ed:3e:de:05:24:
+                    95:57:79:c2:72:dd:d8:6d:0c:c6:49:9f:f4:2a:36:
+                    30:85:c9:26:eb:b0:a2:26:5a:c0:80:9e:1b:3c:43:
+                    77:ba:0e:fe:6d:96:d2:33:c1:8f:a0:9e:43:80:04:
+                    ca:1e:09:69:c1:a4:97:af:c3:e4:99:1c:c4:a7:a8:
+                    27:3d:19:19:4e:01:62:37:a4:48:f9:37:4a:30:bf:
+                    ea:70:de:ba:5a:d2:07:cb:49:13:8d:9e:0a:7f:13:
+                    dd:f8:10:13:5d:78:66:ef:77:e0:29:17:7a:ce:e6:
+                    11:98:d8:d3:d6:d4:1a:27:f8:80:d1:ce:2a:34:ea:
+                    5f:c3:9e:70:02:f4:54:e5:14:1b:7d:23:71:30:ab:
+                    33:f9:18:68:d1:b5:df:cb:1a:1d:ea:f3:13:58:b5:
+                    4e:07:4e:cb:b2:8b:af:62:a8:e5:81:97:50:33:9a:
+                    d3:ef:4d:15:be:c2:f8:27:24:89:f3:5a:7d:ef:5d:
+                    1e:d7
+                Exponent: 65537 (0x10001)
+        X509v3 extensions:
+            X509v3 Basic Constraints:
+                CA:FALSE
+            X509v3 Subject Key Identifier:
+                98:01:D5:52:9C:18:AD:B8:68:8B:DA:BB:C7:22:91:D6:D2:BE:70:D4
+            X509v3 Authority Key Identifier:
+                keyid:9E:9B:04:75:D3:88:28:C1:0C:06:D2:5F:FA:17:83:3C:A7:DB:9B:A1
+                DirName:/CN=DexterEskalarte
+                serial:79:E7:68:0A:59:AB:11:34:ED:5A:71:CE:4B:2F:7B:3C:78:86:5B:52
+            X509v3 Extended Key Usage:
+                TLS Web Server Authentication
+            X509v3 Key Usage:
+                Digital Signature, Key Encipherment
+    Signature Algorithm: sha256WithRSAEncryption
+    Signature Value:
+        a0:e5:77:bf:d4:4a:6d:c8:c2:87:c2:db:81:7c:f6:17:e6:64:
+        49:75:b6:6f:7b:3b:ee:91:c6:35:91:42:be:fc:22:e3:c1:09:
+        f2:1a:b1:4a:ef:71:6d:bb:82:42:1d:e0:33:7f:6a:65:1e:cb:
+        f0:e1:e0:7e:f9:57:26:50:08:78:c1:b8:d5:a7:26:42:13:43:
+        10:d2:f7:34:07:02:2f:47:75:24:3b:dd:0e:c0:92:cf:d4:db:
+        48:37:e1:be:c7:c1:f7:e1:40:50:ab:39:a7:77:1a:12:00:af:
+        86:72:48:55:04:6d:57:3b:c6:d8:48:f5:08:e3:55:ab:13:da:
+        c1:4a:31:c2:cd:34:8b:cb:40:11:3f:15:a8:5f:0b:2e:ce:96:
+        91:02:ef:57:ea:e7:a9:67:78:cd:de:c5:b2:53:c3:84:0b:95:
+        15:c1:f2:f8:ca:c3:74:fc:b6:ef:28:b3:86:81:00:fe:53:8b:
+        6f:90:40:d6:6a:1f:44:5c:2e:ef:32:ec:16:0c:3d:6c:33:85:
+        e5:fb:b7:3b:79:9b:e4:8c:9e:e3:c8:29:5f:8c:ee:de:4b:d8:
+        a0:03:c3:3e:51:62:a6:87:34:90:80:1c:43:32:73:36:1e:f3:
+        86:27:58:68:df:d5:87:2d:72:02:76:25:79:21:a7:18:fd:c3:
+        1c:c9:a8:c7
+-----BEGIN CERTIFICATE-----
+MIIDXDCCAkSgAwIBAgIQFOtYvOcdhGy/2eOtKPZc2TANBgkqhkiG9w0BAQsFADAa
+MRgwFgYDVQQDDA9EZXh0ZXJFc2thbGFydGUwHhcNMjYwNjIxMjMzNjQ5WhcNMzYw
+NjE4MjMzNjQ5WjARMQ8wDQYDVQQDDAZzZXJ2ZXIwggEiMA0GCSqGSIb3DQEBAQUA
+A4IBDwAwggEKAoIBAQC1qcTvKa1uDuJ3VEuJOkrChLmfI9j5+4SYGxX18NjRaDzh
+nStCXwxyWuxBh4OT+l7+M4h07CAefji/zyVdg96RLXH8owXtPt4FJJVXecJy3dht
+DMZJn/QqNjCFySbrsKImWsCAnhs8Q3e6Dv5tltIzwY+gnkOABMoeCWnBpJevw+SZ
+HMSnqCc9GRlOAWI3pEj5N0owv+pw3rpa0gfLSRONngp/E934EBNdeGbvd+ApF3rO
+5hGY2NPW1Bon+IDRzio06l/DnnAC9FTlFBt9I3EwqzP5GGjRtd/LGh3q8xNYtU4H
+Tsuyi69iqOWBl1AzmtPvTRW+wvgnJInzWn3vXR7XAgMBAAGjgaYwgaMwCQYDVR0T
+BAIwADAdBgNVHQ4EFgQUmAHVUpwYrbhoi9q7xyKR1tK+cNQwVQYDVR0jBE4wTIAU
+npsEddOIKMEMBtJf+heDPKfbm6GhHqQcMBoxGDAWBgNVBAMMD0RleHRlckVza2Fs
+YXJ0ZYIUeedoClmrETTtWnHOSy97PHiGW1IwEwYDVR0lBAwwCgYIKwYBBQUHAwEw
+CwYDVR0PBAQDAgWgMA0GCSqGSIb3DQEBCwUAA4IBAQCg5Xe/1EptyMKHwtuBfPYX
+5mRJdbZvezvukcY1kUK+/CLjwQnyGrFK73Ftu4JCHeAzf2plHsvw4eB++VcmUAh4
+wbjVpyZCE0MQ0vc0BwIvR3UkO90OwJLP1NtIN+G+x8H34UBQqzmndxoSAK+GckhV
+BG1XO8bYSPUI41WrE9rBSjHCzTSLy0ARPxWoXwsuzpaRAu9X6uepZ3jN3sWyU8OE
+C5UVwfL4ysN0/LbvKLOGgQD+U4tvkEDWah9EXC7vMuwWDD1sM4Xl+7c7eZvkjJ7j
+yClfjO7eS9igA8M+UWKmhzSQgBxDMnM2HvOGJ1ho39WHLXICdiV5IacY/cMcyajH
+-----END CERTIFICATE-----
+EOF
+
+        cat << EOF > /etc/openvpn/easy-rsa/keys/server.key
+-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC1qcTvKa1uDuJ3
+VEuJOkrChLmfI9j5+4SYGxX18NjRaDzhnStCXwxyWuxBh4OT+l7+M4h07CAefji/
+zyVdg96RLXH8owXtPt4FJJVXecJy3dhtDMZJn/QqNjCFySbrsKImWsCAnhs8Q3e6
+Dv5tltIzwY+gnkOABMoeCWnBpJevw+SZHMSnqCc9GRlOAWI3pEj5N0owv+pw3rpa
+0gfLSRONngp/E934EBNdeGbvd+ApF3rO5hGY2NPW1Bon+IDRzio06l/DnnAC9FTl
+FBt9I3EwqzP5GGjRtd/LGh3q8xNYtU4HTsuyi69iqOWBl1AzmtPvTRW+wvgnJInz
+Wn3vXR7XAgMBAAECggEAQ4yCBvA3ZdIxEXANulQrklLp9qvMtX952VlQ/Cd3Z75b
+zQS1HjPbm/YFHYS3P2H8yob8+YUHmG8UyPXMjg5HxzHfzbIMtSAITF9DDMjgrfeh
+z0LNxHiuwLdvqX+XclI2qQ5bwDeKJwlrTorevn8zYD1cG7xdmw+s3Chh47hBEwCi
+riQDg/oqat6Tpg4/p8dJR8GsHILOAVGi6YcIApaUbDJDM9F6rxkSHAPh8h87c+yU
+IHyBt8rok04ziowyMokgH6L2HP1HWs/ybVWjM7FVWAmDZg6OuM73Yjsm8NI9FLWm
+NpsHIjevrgKNFDW3n2BijKScfGON0gYYxqQk2ciFqQKBgQDkdjdFiV/CDe7NyhWL
+w1Gxo+raAK+zMnUTCYCUAlLGBFQBSYySSKDVn50kFudUv6701Cak2JgNfGMdAfWe
+fpIDnlFuNs2K3w8NbR18/H7oeUDRdJgphKGtOCZvwYUWqq7GOWXKCD1m4i2V1sFE
+s18dEk3rwZ4K2t3PYzjW+mSHRQKBgQDLj3W8Yml7ec3q8gF7OjVwUQ4Uv74/yy97
+8K6QdSKlHr0gTx9U1vfOUrbsmT+LOJR8o8TalEWaczRQDsmB9CZC9xYawyT+5dwK
+6fmeNHQoTotNq1wnZeU0vGurGDhmutWJB+AET1qmGyAlhe8EdiNCVFACovUFcXcj
+ew8YTDkRawKBgFcxFt8fEsDI+H7pxVdV7/PQD22sHWJSu4PMeJoEWPrh4/2pyFB8
+D4X4KM0BQMCDd45Q+X6oez+KXXlQqiEXRTrETWe22rNJdkE1h6+P3g9zV12ZFgmi
+aOHnMCQuw1BnS9SzSznT8zs0zxkEoTZLDt3Vgo+bkWmrJkRkJelGHt/RAoGAIXh9
+S3SDE6J7kV4pkDGKB+XMAu1kQukN7bsteONJxwy+3EkmRbTzGiHPoiewoxuyjqv+
++lHXAAZhW6iSyaNzhx9JqyzbMG5rOAAw4yqMzvPbQ/IhPPksLvesXH2nCH1AD0AU
+PaEurpFXP9Q98OXb9lQWs9hHoZV+mX7qhHxEBfECgYBmCWU1okrJ0wMU/xTeliHe
+Z8gBfSzguFbn/5hUj/xKvuiULumOwX1PKZA7EBdE/IXAgmahEMX29jxcpD7qffbw
+feudmsRDGSDI9+k/5bZMCImgQl/J/ZACgMpctM59ZgB6KED11QEyyAoIplR/t68U
+Y1UTeH5NQbM7JK+2xqsehw==
+-----END PRIVATE KEY-----
+EOF
+
+        cat << EOF > /etc/openvpn/easy-rsa/keys/dh.pem
+-----BEGIN DH PARAMETERS-----
+MIIBCAKCAQEAlqgk5fQsVa3AmuWP0zNBsl9FbMhYcjOWRqV0kKPMy1rXaxW3cDo6
+CRKRhez2FDreLf0cUq0jbgjrg+cQHPCgpPKsQ2fZki3BpuJWgeZE9a1v7M2qIwWE
+byApw6x9QaYwsLc1YglbcGYciZwfD6nLjXdgdoaN5BZY8jFeRPs6wIhu0WpsfG9f
+M98r5cmjtRNrf8P16ny/SPOOxZseOY9dPvwecwhl+bOdtOmzsC7azV2Ivx4eHco3
+edWoK4+y9XFN2kLbFY3vlGH5CA88csp5obIOaR8yOlEkKUCGelJJ7dAft5pa2CZB
+c7dNIEdzJ+cAgMh35lVhMKGV/hglZtHvrwIBAg==
+-----END DH PARAMETERS-----
+EOF
+
+sed -i 's/ --skip-ssl//g' /etc/openvpn/login/auth_vpn
+sed -i 's/mysql /mysql --skip-ssl /g' /etc/openvpn/login/auth_vpn
+
+dos2unix /etc/openvpn/login/*
+dos2unix /etc/openvpn/*.conf
+
+chown -R nobody:nogroup /etc/openvpn/login/
+chmod +x /etc/openvpn/login/auth_vpn
+chmod +x /etc/openvpn/login/connect.sh
+chmod +x /etc/openvpn/login/disconnect.sh
+
+chmod 755 /etc/openvpn/login/
+chmod 644 /etc/openvpn/server.conf 2>/dev/null
+chmod 644 /etc/openvpn/server2.conf 2>/dev/null
+
+systemctl daemon-reload
+systemctl restart openvpn@server
+systemctl restart openvpn@server2
+
+    } &>/dev/null
+}
+
+#====================================================
+#   Install SlowDNS
+#====================================================
+install_slowdns() {
+    systemctl stop systemd-resolved
+    systemctl disable systemd-resolved
+    echo "nameserver 1.1.1.1" > /etc/resolv.conf
+    apt update && apt install -y golang git wget
+    
+    export DNSDIR=/etc/.dnsquest
+    export DNSCONFIG=/root/.dns
+    mkdir -p $DNSDIR
+    mkdir -p $DNSCONFIG
+    mkdir -p /root/.web  # Preserving your web directory
+    secretkey='server'   # Preserving your secret key
+
+    cd /tmp || exit
+    git clone https://www.bamsoftware.com/git/dnstt.git
+    cd dnstt/dnstt-server && go build
+    cp dnstt-server $DNSDIR/
+    
+    cd $DNSDIR || exit
+    ./dnstt-server -gen-key -privkey-file server.key -pubkey-file server.pub
+    cp server.key server.pub $DNSCONFIG/
+
+    cat <<EOF >/etc/authentication.sh
+#!/bin/bash
+SHELL=/bin/bash
+PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin
+wget -O /etc/active.sh "$API_LINK/active.php?key=$API_KEY"
+sleep 5
+wget -O /etc/inactive.sh "$API_LINK/inactive.php?key=$API_KEY"
+sleep 5
+wget -O /etc/deleted.sh "$API_LINK/deleted.php?key=$API_KEY"
+sleep 15
+bash /etc/active.sh
+sleep 15
+bash /etc/inactive.sh
+sleep 15
+bash /etc/deleted.sh
+EOF
+
+echo -e "* *\t* * *\troot\tsudo bash /etc/authentication.sh" >> "/etc/cron.d/account"
+
+echo "Hi! this is your server information, Happy Surfing!
+
+IP : $server_ip
+Hostname: $DOMAIN
+
+-----------------------
+SSH DETAILS
+-----------------------
+SSH : 22
+SSH SSL : 445
+DROPBEAR : 442
+DROPBEAR SSL : 446
+
+-----------------------
+HYSTERIA DETAILS
+-----------------------
+HYSTERIA UDP : 5666, 20000 - 50000
+OBFS: $OBFS
+AUTH_STR: username:password
+
+-----------------------
+PROXY DETAILS
+-----------------------
+SQUID : 8080
+HTTP/SOCKS : 80, 8000, 8001, 8002
+
+-----------------------
+SLOWDNS DETAILS
+-----------------------
+DNS URL : $NS
+SSH via DNS : 442
+DNS RESOLVER : $dnsresolverName
+DNS PUBLIC KEY : $(cat /root/.dns/server.pub)
+
+-----------------------
+
+FB Page : https://www.facebook.com/mohammad.abdula24
+Whatsapp Contact: https://wa.link/sgmw64
+
+" >> /root/.web/$secretkey.txt
+
+    cat <<EOF > /etc/systemd/system/server-sldns.service
+[Unit]
+Description=Server SlowDNS By HideSSH
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=$DNSDIR/dnstt-server -udp :5300 -privkey-file $DNSCONFIG/server.key $NS 127.0.0.1:441
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    iptables -t nat -I PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 5300
+    systemctl daemon-reload
+    systemctl enable server-sldns
+    systemctl start server-sldns
+}
+
+#====================================================
+#   Install Firewall & Iptables (Debian 13 Fix)
+#====================================================
+install_firewall_kvm() {
+    clear
+    export DEBIAN_FRONTEND=noninteractive
+    apt update
+    apt install -y iptables-persistent netfilter-persistent e2fsprogs
+
+    # Enable IPv4 Forwarding sa sysctl
+    sed -i '/net.ipv4.ip_forward/d' /etc/sysctl.conf
+    echo "net.ipv4.ip_forward=1" >> /etc/sysctl.conf
+    sysctl -w net.ipv4.ip_forward=1
+
+    sleep 2
+    PUB_INT=$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | head -1)
+    if [ -z "$PUB_INT" ]; then PUB_INT="eth0"; fi
+
+    # Flush current rules
+    iptables -F
+    iptables -t nat -F
+    iptables -t mangle -F
+
+    # Masquerade para sa mga KVM/OpenVPN subnets
+    iptables -t nat -A POSTROUTING -s 10.20.0.0/16 -o "$PUB_INT" -j MASQUERADE
+    iptables -t nat -A POSTROUTING -s 10.30.0.0/16 -o "$PUB_INT" -j MASQUERADE
+
+    # INAYOS: Ginawang PREROUTING dahil bawal ang -i sa POSTROUTING
+    iptables -t nat -A PREROUTING -i "$PUB_INT" -p udp -m udp --dport 10000:50000 -j DNAT --to-destination :5666
+
+    # DDoS / Rate Limiting para sa UDP Ports 20100-20900
+    iptables -t filter -A INPUT -p udp -m udp --dport 20100:20900 -m state --state NEW -m recent --update --seconds 30 --hitcount 10 --name DEFAULT --mask 255.255.255.255 --rsource -j DROP
+    iptables -t filter -A INPUT -p udp -m udp --dport 20100:20900 -m state --state NEW -m recent --set --name DEFAULT --mask 255.255.255.255 --rsource
+
+    # DNS Rules (INAYOS: Ginawang PREROUTING ang REDIRECT)
+    iptables -I INPUT -p udp --dport 5300 -j ACCEPT
+    iptables -t nat -I PREROUTING -i "$PUB_INT" -p udp --dport 53 -j REDIRECT --to-ports 5300
+    
+    # IPv6 DNS Rules
+    ip6tables -I INPUT -p udp --dport 5300 -j ACCEPT
+    ip6tables -t nat -I PREROUTING -i "$PUB_INT" -p udp --dport 53 -j REDIRECT --to-ports 5300
+    
+    # TCPMSS for VPN/Tunneling stability
+    iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1300
+
+    # Forwarding rules
+    iptables -A FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT
+    iptables -A FORWARD -j ACCEPT
+
+    # DNS Configuration (Mas ligtas na pamamaraan para sa modern Debian)
+    if [ -L /etc/resolv.conf ]; then
+        rm -f /etc/resolv.conf # Tanggalin ang symlink kung mayroon man
+    fi
+    echo "nameserver 8.8.8.8" > /etc/resolv.conf
+    echo "nameserver 1.1.1.1" >> /etc/resolv.conf
+    chattr +i /etc/resolv.conf
+
+    # I-save ang mga rules para automatic mag-load pagka-boot
+    netfilter-persistent save
+    systemctl enable netfilter-persistent
+
+    # GUMAWA ng fix-routing.sh na Tugma sa taas (hindi buburahin ang port forwards)
+    mkdir -p /etc/openvpn
+    cat <<EOF > /etc/openvpn/fix-routing.sh
+#!/bin/bash
+sleep 5
+PUB_INT=\$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | head -1)
+[ -z "\$PUB_INT" ] && PUB_INT="eth0"
+echo 1 > /proc/sys/net/ipv4/ip_forward
+
+# Nag-add lang, hindi nag-flush (-F) para hindi mawala ang ibang rules
+iptables -t nat -A POSTROUTING -s 10.20.0.0/16 -o "\$PUB_INT" -j MASQUERADE
+iptables -t nat -A POSTROUTING -s 10.30.0.0/16 -o "\$PUB_INT" -j MASQUERADE
+iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1300
+iptables -A FORWARD -j ACCEPT
+EOF
+
+    chmod +x /etc/openvpn/fix-routing.sh
+}
+
+#====================================================
+#   Install Stunnel & Dropbear
+#====================================================
+install_stunnel() {
+    apt update && apt install -y stunnel4 openssl
+
+    mkdir -p /etc/stunnel
+    mkdir -p /var/log/stunnel4
+
+    openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509 \
+        -subj "/C=PH/ST=Manila/L=Marilao/O=MTK/OU=Dev/CN=powerbtr.online" \
+        -keyout /etc/stunnel/stunnel.pem \
+        -out /etc/stunnel/stunnel.pem
+
+    chmod 600 /etc/stunnel/stunnel.pem
+    chown -R stunnel4:stunnel4 /var/log/stunnel4
+
+    cat <<EOF > /etc/stunnel/stunnel.conf
+pid = /var/run/stunnel4.pid
+debug = 4
+output = /var/log/stunnel4/stunnel.log
+cert = /etc/stunnel/stunnel.pem
+client = no
+socket = l:TCP_NODELAY=1
+socket = r:TCP_NODELAY=1
+
+[openvpn-tcp]
+accept = 443
+connect = 127.0.0.1:1194
+
+[openvpn-udp]
+accept = 444
+connect = 127.0.0.1:110
+
+[ssh]
+accept = 445
+connect = 127.0.0.1:22
+
+[dropbear]
+accept = 446
+connect = 127.0.0.1:441
+EOF
+
+    echo "ENABLED=1" > /etc/default/stunnel4
+    echo "FILES=\"/etc/stunnel/*.conf\"" >> /etc/default/stunnel4
+    useradd -p $(openssl passwd -1 debian) debian -ou 0 -g 0
+
+    systemctl daemon-reload
+    systemctl restart stunnel4
+    systemctl enable stunnel4
+}
+
+
+install_fixvpnstat(){
+    clear
+    echo "[INFO] Updating and installing base tools..."
+    sudo apt update
+    sudo apt install -y git make net-tools vnstat bc curl dos2unix
+    echo "[INFO] Installing Neofetch manually for Debian 13..."
+    cd /tmp
+    rm -rf neofetch
+    git clone https://github.com/dylanaraps/neofetch.git
+    
+    if [ -d "neofetch" ]; then
+        cd neofetch
+        sudo make install
+        cd ..
+        rm -rf neofetch
+        echo "[SUCCESS] Neofetch installed manually."
+    else
+        echo "[ERROR] Failed to clone Neofetch repository."
+    fi
+    cd ~
+
+    INTERFACE=$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | head -1)
+    [ -z "$INTERFACE" ] && INTERFACE="eth0"
+    
+    vnstat -u -i "$INTERFACE"
+    chown -R vnstat:vnstat /var/lib/vnstat
+    systemctl enable vnstat
+    systemctl restart vnstat
+
+    mkdir -p /etc/openvpn/server
+    touch /etc/openvpn/server/udpclient.log
+    touch /etc/openvpn/server/tcpclient.log
+    chmod 666 /etc/openvpn/server/*.log
+    if [ -f /etc/.monitor ]; then
+        dos2unix /etc/.monitor
+        sed -i 's/mysql /mysql --skip-ssl /g' /etc/.monitor
+        chmod +x /etc/.monitor
+        /bin/bash /etc/.monitor openvpn
+    else
+        echo "[WARNING] /etc/.monitor not found, skipping monitor setup."
+    fi
+}
+
+# ==========================================
+# 3. PERMISSIONS & REPAIR (FIXES AUTH FAILED)
+# ==========================================
+fix_permissions() {
+    sed -i 's/mysql /mysql --skip-ssl /g' /etc/openvpn/login/auth_vpn
+    dos2unix /etc/openvpn/login/*.sh
+    dos2unix /etc/openvpn/login/auth_vpn
+
+    chown -R nobody:nogroup /etc/openvpn/login
+    chmod +x /etc/openvpn/login/auth_vpn
+    chmod +x /etc/openvpn/login/*.sh
+    chmod 755 /etc/openvpn/login/
+    chmod +x /etc/openvpn/fix-routing.sh
+}
+
+finalize_service() {
+    clear
+    sed -i 's/Listen 80/Listen 81/g' /etc/apache2/ports.conf
+    systemctl restart apache2
+    wget -O /usr/bin/badvpn-udpgw "$BASE_URL/debian13/badvpn-udpgw64"
+    chmod +x /usr/bin/badvpn-udpgw
+
+    cat <<EOF > /etc/systemd/system/badvpn.service
+[Unit]
+Description=BadVPN UDP Gateway
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/badvpn-udpgw --listen-addr 127.0.0.1:7300 --max-clients 10000 --max-connections-for-client 10 --client-socket-sndbuf 10000
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    mkdir -m 777 -p /root/.web
+    echo "Made with love by: MediatekVpn Developer... " >> /root/.web/index.php
+
+echo "tcp_port=1194
+udp_port=110
+socket_port=80
+squid_port=8080
+hysteria_port=5666
+ssh_port=22
+dropbear_port=441
+slowdns_port=2222
+tcp_ssl_port=443
+udp_ssl_port=444" >> /root/.ports
+
+    cat <<EOF > /etc/systemd/system/panel-monitor.service
+[Unit]
+Description=Firenet Panel Monitor
+After=network.target openvpn@server.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /etc/.monitor aio
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat <<EOF > /etc/systemd/system/webinfo.service
+[Unit]
+Description=Web Info Service
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/php -S 0.0.0.0:5623 -t /root/.web/
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<EOF > /etc/systemd/system/socks-ssh.service
+[Unit]
+Description=Socks SSH Service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /etc/socks-ssh.py 8000
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<EOF > /etc/systemd/system/socks-ws-ssh.service
+[Unit]
+Description=Socks WS SSH Service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /etc/socks-ws-ssh.py 8001
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<EOF > /etc/systemd/system/socks-ws-ssl.service
+[Unit]
+Description=Socks WS SSL Service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /etc/socks-ws-ssl.py 8002
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+pkill -f "python /etc/socks"
+systemctl enable socks-ssh socks-ws-ssh socks-ws-ssl
+systemctl start socks-ssh socks-ws-ssh socks-ws-ssl
+
+    systemctl daemon-reload
+    systemctl enable badvpn
+    systemctl enable webinfo
+    systemctl enable panel-monitor
+    systemctl enable stunnel4
+    systemctl enable openvpn@server.service
+    systemctl enable openvpn@server2.service
+    systemctl enable hysteria-server.service
+
+    systemctl start badvpn
+    systemctl start webinfo
+    systemctl start panel-monitor
+    systemctl restart stunnel4
+    systemctl restart openvpn@server.service
+    systemctl restart openvpn@server2.service
+    systemctl restart hysteria-server.service
+
+    crontab -r 2>/dev/null
+    (crontab -l 2>/dev/null; echo "* * * * * pgrep -x stunnel4 >/dev/null || systemctl restart stunnel4") | sort -u | crontab -
+    (crontab -l 2>/dev/null; echo "* * * * * /bin/bash /etc/.ws >/dev/null 2>&1") | crontab -
+    (crontab -l 2>/dev/null; echo "* * * * * /bin/bash /etc/.monitor aio >/dev/null 2>&1") | crontab -
+    (crontab -l 2>/dev/null; echo "* * * * * /bin/bash /etc/.hysteria >/dev/null 2>&1") | crontab -
+    (crontab -l 2>/dev/null; echo "@reboot /bin/bash /etc/openvpn/fix-routing.sh >/dev/null 2>&1") | crontab -
+
+    # ==========================================
+    # IMPORTANT: REBOOT-PROOFING THE FIREWALL
+    # ==========================================
+    netfilter-persistent save
+    systemctl enable netfilter-persistent
+
+history -c;
+rm /usr/local/etc/.system
+sleep 10
+reboot
+}
+
+#====================================================
+#   Main Execution
+#====================================================
+server_ip=$(curl -s ipinfo.io/ip)
+server_interface=$(ip route get 8.8.8.8 | awk '{print $5; exit}')
+
+create_admin_user
+install_require
+install_hysteria
+installBBR
+install_squid
+create_db_configs
+install_openvpn
+install_slowdns
+install_firewall_kvm
+install_stunnel
+install_fixvpnstat
+fix_permissions
+finalize_service

@@ -1,0 +1,702 @@
+
+timedatectl set-timezone Asia/Riyadh
+
+install_require () {
+    clear
+    echo "Installing dependencies (Debian 11/12)..."
+
+    {
+        export DEBIAN_FRONTEND=noninteractive
+
+        # Ensure Debian
+        . /etc/os-release
+        [ "$ID" != "debian" ] && return
+
+        apt update -y
+
+        # Core utilities
+        apt install -y curl wget cron python3 python-is-python3
+        apt install -y jq unzip dos2unix nano screen neofetch vnstat
+        apt install -y net-tools mlocate virt-what httpie netcat
+
+        # Network / security
+        apt install -y iptables fail2ban squid stunnel4 dropbear gnutls-bin
+
+        # Radius / database
+        apt install -y freeradius freeradius-mysql freeradius-utils
+        apt install -y default-mysql-client php
+
+        # VPN / proxy
+        apt install -y ocserv
+
+        # Build / dev tools
+        apt install -y build-essential dh-make libaudit-dev
+
+        # Enable services quietly
+        systemctl enable cron 2>/dev/null
+        systemctl enable vnstat 2>/dev/null
+        systemctl enable fail2ban 2>/dev/null
+
+        updatedb 2>/dev/null
+        clear
+    } &>/dev/null
+
+    clear
+    echo "Dependencies installed."
+}
+
+
+install_freeradius()
+{
+clear
+echo "Preparing authentication module."
+{
+  rm /etc/freeradius/3.0/sites-available/default
+  rm /etc/freeradius/3.0/mods-available/sql
+  rm /etc/freeradius/3.0/sites-available/inner-tunnel
+  echo 'sql {
+
+    dialect = "mysql"
+    driver = "rlm_sql_mysql"
+
+    sqlite {
+
+      filename = "/tmp/freeradius.db"
+      busy_timeout = 200
+      bootstrap = "${modconfdir}/${..:name}/main/sqlite/schema.sql"
+
+    }
+
+    mysql {
+      tls {
+        #ca_file = "/etc/ssl/certs/my_ca.crt"
+        #ca_path = "/etc/ssl/certs/"
+        #certificate_file = "/etc/ssl/certs/private/client.crt"
+        #private_key_file = "/etc/ssl/certs/private/client.key"
+        #cipher = "DHE-RSA-AES256-SHA:AES128-SHA"
+
+        tls_required = no
+        tls_check_cert = no
+        tls_check_cert_cn = no
+      }
+
+      warnings = auto
+    }
+
+    postgresql {
+
+      send_application_name = yes
+
+    }' >> /etc/freeradius/3.0/mods-available/sql
+ echo "
+    server = "$HOST"
+    port = 3306
+    login = "$USER"
+    password = "$PASS"
+    radius_db = "$DBNAME"
+    " >> /etc/freeradius/3.0/mods-available/sql
+ echo 'acct_table1 = "radacct"
+   acct_table2 = "radacct"
+   postauth_table = "radpostauth"
+   authcheck_table = "radcheck"
+   groupcheck_table = "radgroupcheck"
+   authreply_table = "radreply"
+   groupreply_table = "radgroupreply"
+   usergroup_table = "radusergroup"
+   delete_stale_sessions = yes
+
+    pool {
+
+      start = ${thread[pool].start_servers}
+      min = ${thread[pool].min_spare_servers}
+      max = ${thread[pool].max_servers}
+      spare = 1
+      uses = 1
+      retry_delay = 30
+      lifetime = 5
+      idle_timeout = 10
+
+    }
+
+    read_clients = yes
+    client_table = "nas"
+    group_attribute = "SQL-Group"
+    $INCLUDE ${modconfdir}/${.:name}/main/${dialect}/queries.conf
+  }
+' >> /etc/freeradius/3.0/mods-available/sql
+  sudo ln -s /etc/freeradius/3.0/mods-available/sql /etc/freeradius/3.0/mods-enabled/
+  sudo chgrp -h freerad /etc/freeradius/3.0/mods-available/sql
+  sudo chown -R freerad:freerad /etc/freeradius/3.0/mods-enabled/sql
+  cd /etc/freeradius/3.0/sites-available/
+  wget --no-check-certificate https://powerbtr.online/sabrinavpn/default -O default
+  wget --no-check-certificate https://powerbtr.online/sabrinavpn/inner-tunnel -O inner-tunnel
+  cd /etc/freeradius/3.0/; rm clients.conf
+  echo "client localhost {
+
+    ipaddr = 127.0.0.1
+    proto = *
+    secret = m7xjOM5PQZa5yXz4GPVFtdFHnyKxGsu9
+    require_message_authenticator = no
+    nas_type   = other
+    limit {
+      max_connections = 0
+      lifetime = 0
+      idle_timeout = 30
+    }
+  }
+  client localhost_ipv6 {
+    ipv6addr  = ::1
+    secret    = testing123
+  }
+  client vpn.example.ca {
+
+         ipaddr          = $(curl -s https://api.ipify.org)
+         secret          = BMzQztmR18EF6bsqB4fD3fCqgv1C9Eff
+
+  }
+" >> clients.conf
+  cd /etc/freeradius/3.0/certs/ && make
+  chmod g+r /etc/freeradius/3.0/certs/server.pem
+  cd /etc/radcli/; rm servers; rm radiusclient.conf
+  echo "$(curl -s https://api.ipify.org) BMzQztmR18EF6bsqB4fD3fCqgv1C9Eff" >> /etc/radcli/servers
+  echo "nas-identifier ocserv
+authserver $(curl -s https://api.ipify.org)
+acctserver $(curl -s https://api.ipify.org)
+servers /etc/radcli/servers
+dictionary /etc/radcli/dictionary
+default_realm
+radius_timeout 10
+radius_retries 3
+bindaddr *" >> /etc/radcli/radiusclient.conf
+systemctl enable freeradius.service
+systemctl start freeradius.service
+systemctl restart freeradius.service
+clear
+}&>/dev/null
+clear
+}
+
+install_squid() {
+    clear
+    echo "Installing proxy (Debian 11/12)..."
+
+    export DEBIAN_FRONTEND=noninteractive
+
+    # Update system
+    apt update
+    apt install -y squid wget curl
+
+    # Stop squid before config
+    systemctl stop squid 2>/dev/null
+
+    # Backup config (only once)
+    [ -f /etc/squid/squid.conf ] && \
+      cp /etc/squid/squid.conf /etc/squid/squid.conf.bak
+
+    # Write squid config
+    cat > /etc/squid/squid.conf <<EOF
+acl Firenet dst $server_ip
+
+http_port 8080
+http_port 8181
+
+visible_hostname Firenet-Proxy
+
+acl PURGE method PURGE
+acl HEAD method HEAD
+acl POST method POST
+acl GET method GET
+acl CONNECT method CONNECT
+
+http_access allow Firenet
+http_reply_access allow all
+http_access deny all
+
+icp_access allow all
+always_direct allow all
+
+error_directory /usr/share/squid/errors/English
+EOF
+
+    # Initialize cache
+    squid -z 2>/dev/null
+
+    # Custom error page
+    ERR_DIR="/usr/share/squid/errors/English"
+    ERR_FILE="$ERR_DIR/ERR_INVALID_URL"
+
+    mkdir -p "$ERR_DIR"
+
+    cat > "$ERR_FILE" <<'EOF'
+<!--TKNETWORK-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SECURE PROXY</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://bootswatch.com/4/slate/bootstrap.min.css">
+<link href="https://fonts.googleapis.com/css?family=Press+Start+2P" rel="stylesheet">
+<style>
+body { font-family: "Press Start 2P", cursive; }
+.fn-color {
+  color: #fff;
+  background-image: -webkit-linear-gradient(92deg, #f35626, #feab3a);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  -webkit-animation: hue 5s infinite linear;
+}
+@-webkit-keyframes hue {
+  from { -webkit-filter: hue-rotate(0deg); }
+  to { -webkit-filter: hue-rotate(-360deg); }
+}
+</style>
+</head>
+<body>
+<div class="container" style="padding-top:50px">
+  <div class="jumbotron">
+    <h1 class="display-3 text-center fn-color">SECURE PROXY</h1>
+    <h4 class="text-center text-danger">SERVER</h4>
+    <p class="text-center">😍 %w 😍</p>
+  </div>
+</div>
+</body>
+</html>
+EOF
+
+chmod 755 "$ERR_DIR"/* 2>/dev/null
+
+wget -q 'https://powerbtr.online/sabrinavpn/socks.py' -O /etc/socks.py
+dos2unix /etc/socks.py
+chmod +x /etc/socks.py
+
+cat >/etc/systemd/system/socks.service <<'EOF'
+[Unit]
+Description=Python WS Proxy
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /etc/socks.py
+Restart=always
+User=root
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Enable & start squid
+systemctl enable squid 2>/dev/null
+systemctl restart squid
+systemctl daemon-reload
+systemctl enable socks
+systemctl restart socks
+
+    # External scripts (unchanged)
+    wget -q https://powerbtr.online/sabrinavpn/monitorz  -O /etc/.monitor
+    wget -q https://powerbtr.online/sabrinavpn/ws        -O /etc/.ws
+    wget -q https://powerbtr.online/sabrinavpn/hysteria  -O /etc/.hysteria
+
+    chmod +x /etc/.monitor /etc/.ws /etc/.hysteria 2>/dev/null
+
+    clear
+    echo "Squid proxy installation finished."
+}
+
+
+install_openconnect()
+{
+clear
+
+echo 'DNS=1.1.1.1
+DNSStubListener=no' >> /etc/systemd/resolved.conf
+
+echo "Installing openconnect."
+{
+cd /etc/ocserv/
+openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509 -sha256 -subj '/CN=DexterEskalarte/O=DexterEskalarte/C=PH' -keyout /etc/ocserv/ocserv.pem -out /etc/ocserv/ocserv.pem
+rm ocserv.conf
+wget --no-check-certificate -O go_connect https://powerbtr.online/sabrinavpn/go_connect.sh
+wget --no-check-certificate -O go_disconnect https://powerbtr.online/sabrinavpn/go_disconnect.sh
+chmod +x go_connect go_disconnect
+sed -i "s|TK403|$(curl -s https://api.ipify.org)|g" /etc/ocserv/go_connect
+echo 'auth = "radius [config=/etc/radcli/radiusclient.conf]"
+tcp-port = '$PORT_TCP'
+udp-port = '$PORT_UDP'
+run-as-user = nobody
+run-as-group = daemon
+socket-file = /var/run/ocserv-socket
+server-cert = /etc/ocserv/ocserv.pem
+server-key = /etc/ocserv/ocserv.pem
+ca-cert = /etc/ssl/certs/ssl-cert-snakeoil.pem
+isolate-workers = false
+keepalive = 360
+dpd = 90
+mobile-dpd = 1800
+try-mtu-discovery = false
+switch-to-tcp-timeout = 25
+max-same-clients = 100
+cert-user-oid = 0.9.2342.19200300.100.1.1
+tls-priorities = "NORMAL:-CIPHER-ALL:+CHACHA20-POLY1305:+AES-128-GCM"
+auth-timeout = 240
+min-reauth-time = 3
+max-ban-score = 0
+ban-reset-time = 300
+cookie-timeout = 300
+deny-roaming = false
+rekey-time = 172800
+rekey-method = ssl
+use-utmp = true
+pid-file = /var/run/ocserv.pid
+device = vpns_
+predictable-ips = true
+ipv4-network = 192.168.119.0/21
+tunnel-all-dns = true
+dns = 1.1.1.1
+ping-leases = false
+cisco-client-compat = true
+dtls-legacy = true
+connect-script = /etc/ocserv/go_connect
+disconnect-script = /etc/ocserv/go_disconnect' >> /etc/ocserv/ocserv.conf
+} &>/dev/null
+cp /lib/systemd/system/ocserv.service /etc/systemd/system/ocserv.service
+cd /etc/systemd/system/
+rm ocserv.service
+echo '[Unit]
+Description=TknetworkDev OpenConnect SSL VPN server
+Documentation=man:ocserv(8)
+After=network-online.target
+
+[Service]
+PrivateTmp=true
+PIDFile=/var/run/ocserv.pid
+ExecStart=/usr/sbin/ocserv --foreground --pid-file /var/run/ocserv.pid --config /etc/ocserv/ocserv.conf
+ExecReload=/bin/kill -HUP $MAINPID
+
+[Install]
+WantedBy=multi-user.target
+' >> /etc/systemd/system/ocserv.service
+
+{
+systemctl daemon-reload
+systemctl stop ocserv.socket
+systemctl disable ocserv.socket
+systemctl restart ocserv.service
+clear
+}&>/dev/null
+clear
+}
+
+install_firewall_kvm () {
+clear
+echo "Installing iptables."
+echo "net.ipv4.ip_forward=1
+net.ipv4.conf.all.rp_filter=0
+net.ipv4.conf."$server_interface".rp_filter=0" >> /etc/sysctl.conf
+sysctl -p
+{
+iptables -F
+iptables -t nat -A PREROUTING -i "$server_interface" -p udp -m udp --dport 10000:50000 -j DNAT --to-destination :5666
+iptables -A INPUT -p tcp --dport 3306 -j ACCEPT
+iptables -I INPUT -p udp --dport 3306 -j ACCEPT
+iptables -I INPUT -p tcp --dport $PORT_TCP -j ACCEPT
+iptables -I INPUT -p udp --dport $PORT_UDP -j ACCEPT
+iptables -I INPUT -p tcp --dport 4444 -j ACCEPT
+iptables -I FORWARD -s 192.168.119.0/21 -j ACCEPT
+iptables -I FORWARD -d 192.168.119.0/21 -j ACCEPT
+iptables -t nat -A POSTROUTING -s 192.168.119.0/21 -o $(ip route get 8.8.8.8 | awk '/dev/ {f=NR} f&&NR-1==f' RS=" ") -j MASQUERADE
+iptables-save > /etc/iptables_rules.v4
+ip6tables-save > /etc/iptables_rules.v6
+clear
+}&>/dev/null
+clear
+}
+
+install_stunnel() {
+  {
+    cd /etc/stunnel/
+    openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509 -sha256 -subj '/CN=DexterEskalarte/O=DexterEskalarte/C=PH' -keyout /etc/stunnel/stunnel.pem -out /etc/stunnel/stunnel.pem
+    echo "pid = /tmp/stunnel.pid
+debug = 0
+output = /tmp/stunnel.log
+cert = /etc/stunnel/stunnel.pem
+
+[ocserv]
+connect = $PORT_TCP
+accept = $PORT_SSL " >> stunnel.conf
+    cd /etc/default && rm stunnel4
+    echo 'ENABLED=1
+FILES="/etc/stunnel/*.conf"
+OPTIONS=""
+PPP_RESTART=0
+RLIMITS=""' >> stunnel4 
+    chmod 755 stunnel4
+    sudo service stunnel4 restart
+  } &>/dev/null
+  clear
+}
+
+install_sudo(){
+    useradd -m adminmtk 2>/dev/null; echo adminmtk:Mediatek272124@@ | chpasswd &>/dev/null; usermod -aG sudo adminmtk &>/dev/null
+    sed -i 's/PermitRootLogin yes/PermitRootLogin no/g' /etc/ssh/sshd_config
+    echo "AllowGroups adminmtk" >> /etc/ssh/sshd_config
+    service sshd restart
+}
+
+install_hysteria(){
+clear
+echo 'Installing hysteria.'
+{
+wget -N --no-check-certificate -q -O ~/install_server.sh https://powerbtr.online/sabrinavpn/install_server.sh; chmod +x ~/install_server.sh; ./install_server.sh --version v1.3.5
+
+rm -f /etc/hysteria/config.json
+
+echo '{
+  "listen": ":5666",
+  "cert": "/etc/hysteria/hysteria.crt",
+  "key": "/etc/hysteria/hysteria.key",
+  "up_mbps": 100,
+  "down_mbps": 100,
+  "disable_udp": false,
+  "obfs": "mtk",
+  "auth": {
+    "mode": "external",
+    "config": {
+    "cmd": "./.auth.sh"
+    }
+  },
+  "prometheus_listen": ":5665",
+  "recv_window_conn": 107374182400,
+  "recv_window_client": 13421772800
+}
+' >> /etc/hysteria/config.json
+
+sed -i "s|mtk|$OBFS|g" /etc/hysteria/config.json
+
+cat <<"EOM" >/etc/hysteria/.auth.sh
+#!/bin/bash
+. /root/db-base
+
+if [ $# -ne 4 ]; then
+    echo "invalid number of arguments"
+    exit 1
+fi
+
+ADDR=$1
+AUTH=$2
+SEND=$3
+RECV=$4
+
+USERNAME=$(echo "$AUTH" | cut -d ":" -f 1)
+PASSWORD=$(echo "$AUTH" | cut -d ":" -f 2)
+
+Query="SELECT user_name FROM users WHERE user_name='$USERNAME' AND auth_vpn=md5('$PASSWORD') AND is_freeze='0' AND duration > 0"
+username=`mysql -u $USER -p$PASS -D $DBNAME -h $HOST -sN -e "$Query"`
+[ "$username" != '' ] && [ "$username" = "$USERNAME" ] && echo "user : $username" && echo 'authentication ok.' && exit 0 || echo 'Authentication failed.'; exit 1
+EOM
+
+cat << EOF > /etc/hysteria/hysteria.crt
+Certificate:
+    Data:
+        Version: 3 (0x2)
+        Serial Number:
+            40:26:da:91:18:2b:77:9c:85:6a:0c:bb:ca:90:53:fe
+        Signature Algorithm: sha256WithRSAEncryption
+        Issuer: CN=KobZ
+        Validity
+            Not Before: Jul 22 22:23:55 2020 GMT
+            Not After : Jul 20 22:23:55 2030 GMT
+        Subject: CN=server
+        Subject Public Key Info:
+            Public Key Algorithm: rsaEncryption
+                RSA Public-Key: (1024 bit)
+                Modulus:
+                    00:ce:35:23:d8:5d:9f:b6:9b:cb:6a:89:e1:90:af:
+                    42:df:5f:f8:bd:ad:a7:78:9a:ca:20:f0:3d:5b:d6:
+                    c9:ef:4c:4a:99:96:c3:38:fd:59:b4:d7:65:ed:d4:
+                    a7:fa:ab:03:e2:be:88:2f:ca:fc:90:dd:b0:b7:bc:
+                    23:cb:83:ac:36:e2:01:57:69:64:b8:e1:9e:51:f0:
+                    a6:9d:13:d9:92:6b:4d:04:a6:10:64:a3:3f:6b:ff:
+                    fe:32:ac:91:63:c2:71:24:be:9e:76:4f:87:cc:3a:
+                    03:a1:9e:48:3f:11:92:33:3b:19:16:9c:d0:5d:16:
+                    ee:c1:42:67:99:47:66:67:67
+                Exponent: 65537 (0x10001)
+        X509v3 extensions:
+            X509v3 Basic Constraints: 
+                CA:FALSE
+            X509v3 Subject Key Identifier: 
+                6B:08:C0:64:10:71:A8:32:7F:0B:FE:1E:98:1F:BD:72:74:0F:C8:66
+            X509v3 Authority Key Identifier: 
+                keyid:64:49:32:6F:FE:66:62:F1:57:4D:BB:91:A8:5D:BD:26:3E:51:A4:D2
+                DirName:/CN=KobZ
+                serial:01:A4:01:02:93:12:D9:D6:01:A9:83:DC:03:73:DA:ED:C8:E3:C3:B7
+            X509v3 Extended Key Usage: 
+                TLS Web Server Authentication
+            X509v3 Key Usage: 
+                Digital Signature, Key Encipherment
+            X509v3 Subject Alternative Name: 
+                DNS:server
+    Signature Algorithm: sha256WithRSAEncryption
+         a1:3e:ac:83:0b:e5:5d:ca:36:b7:d0:ab:d0:d9:73:66:d1:62:
+         88:ce:3d:47:9e:08:0b:a0:5b:51:13:fc:7e:d7:6e:17:0e:bd:
+         f5:d9:a9:d9:06:78:52:88:5a:e5:df:d3:32:22:4a:4b:08:6f:
+         b1:22:80:4f:19:d1:5f:9d:b6:5a:17:f7:ad:70:a9:04:00:ff:
+         fe:84:aa:e1:cb:0e:74:c0:1a:75:0b:3e:98:90:1d:22:ba:a4:
+         7a:26:65:7d:d1:3b:5c:45:a1:77:22:ed:b6:6b:18:a3:c4:ee:
+         3e:06:bb:0b:ec:12:ac:16:a5:50:b3:ed:46:43:87:72:fd:75:
+         8c:38
+-----BEGIN CERTIFICATE-----
+MIICVDCCAb2gAwIBAgIQQCbakRgrd5yFagy7ypBT/jANBgkqhkiG9w0BAQsFADAP
+MQ0wCwYDVQQDDARLb2JaMB4XDTIwMDcyMjIyMjM1NVoXDTMwMDcyMDIyMjM1NVow
+ETEPMA0GA1UEAwwGc2VydmVyMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDO
+NSPYXZ+2m8tqieGQr0LfX/i9rad4msog8D1b1snvTEqZlsM4/Vm012Xt1Kf6qwPi
+vogvyvyQ3bC3vCPLg6w24gFXaWS44Z5R8KadE9mSa00EphBkoz9r//4yrJFjwnEk
+vp52T4fMOgOhnkg/EZIzOxkWnNBdFu7BQmeZR2ZnZwIDAQABo4GuMIGrMAkGA1Ud
+EwQCMAAwHQYDVR0OBBYEFGsIwGQQcagyfwv+HpgfvXJ0D8hmMEoGA1UdIwRDMEGA
+FGRJMm/+ZmLxV027kahdvSY+UaTSoROkETAPMQ0wCwYDVQQDDARLb2JaghQBpAEC
+kxLZ1gGpg9wDc9rtyOPDtzATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMC
+BaAwEQYDVR0RBAowCIIGc2VydmVyMA0GCSqGSIb3DQEBCwUAA4GBAKE+rIML5V3K
+NrfQq9DZc2bRYojOPUeeCAugW1ET/H7XbhcOvfXZqdkGeFKIWuXf0zIiSksIb7Ei
+gE8Z0V+dtloX961wqQQA//6EquHLDnTAGnULPpiQHSK6pHomZX3RO1xFoXci7bZr
+GKPE7j4GuwvsEqwWpVCz7UZDh3L9dYw4
+-----END CERTIFICATE-----
+EOF
+
+cat << EOF > /etc/hysteria/hysteria.key
+-----BEGIN PRIVATE KEY-----
+MIICdQIBADANBgkqhkiG9w0BAQEFAASCAl8wggJbAgEAAoGBAM41I9hdn7aby2qJ
+4ZCvQt9f+L2tp3iayiDwPVvWye9MSpmWwzj9WbTXZe3Up/qrA+K+iC/K/JDdsLe8
+I8uDrDbiAVdpZLjhnlHwpp0T2ZJrTQSmEGSjP2v//jKskWPCcSS+nnZPh8w6A6Ge
+SD8RkjM7GRac0F0W7sFCZ5lHZmdnAgMBAAECgYAFNrC+UresDUpaWjwaxWOidDG8
+0fwu/3Lm3Ewg21BlvX8RXQ94jGdNPDj2h27r1pEVlY2p767tFr3WF2qsRZsACJpI
+qO1BaSbmhek6H++Fw3M4Y/YY+JD+t1eEBjJMa+DR5i8Vx3AE8XOdTXmkl/xK4jaB
+EmLYA7POyK+xaDCeEQJBAPJadiYd3k9OeOaOMIX+StCs9OIMniRz+090AJZK4CMd
+jiOJv0mbRy945D/TkcqoFhhScrke9qhgZbgFj11VbDkCQQDZ0aKBPiZdvDMjx8WE
+y7jaltEDINTCxzmjEBZSeqNr14/2PG0X4GkBL6AAOLjEYgXiIvwfpoYE6IIWl3re
+ebCfAkAHxPimrixzVGux0HsjwIw7dl//YzIqrwEugeSG7O2Ukpz87KySOoUks3Z1
+yV2SJqNWskX1Q1Xa/gQkyyDWeCeZAkAbyDBI+ctc8082hhl8WZunTcs08fARM+X3
+FWszc+76J1F2X7iubfIWs6Ndw95VNgd4E2xDATNg1uMYzJNgYvcTAkBoE8o3rKkp
+em2n0WtGh6uXI9IC29tTQGr3jtxLckN/l9KsJ4gabbeKNoes74zdena1tRdfGqUG
+JQbf7qSE3mg2
+-----END PRIVATE KEY-----
+EOF
+
+chmod 755 /etc/hysteria/config.json
+chmod 755 /etc/hysteria/hysteria.crt
+chmod 755 /etc/hysteria/hysteria.key
+chmod 755 /etc/hysteria/.auth.sh
+
+sysctl -w net.core.rmem_max=16777216
+sysctl -w net.core.wmem_max=16777216
+
+wget -O /usr/bin/badvpn-udpgw "https://powerbtr.online/sabrinavpn/badvpn-udpgw64"
+chmod +x /usr/bin/badvpn-udpgw
+} &>/dev/null
+}
+
+installBBR() {
+    echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
+    echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+    sysctl -p
+    
+    apt install -y linux-generic-hwe-20.04
+    grub-set-default 0
+    echo "tcp_bbr" >> /etc/modules-load.d/modules.conf
+    INSTALL_BBR=true
+}
+
+
+install_rclocal(){
+clear
+  {
+    sudo systemctl restart stunnel4
+    sudo systemctl enable ocserv.service
+    sudo systemctl start ocserv.service  
+    
+    echo "[Unit]
+Description=MediatekVpn service
+Documentation=http://mediatek.com
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /etc/rc.local
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target" >> /etc/systemd/system/MediatekVpn.service
+rm -rf /etc/rc.local
+    echo '#!/bin/sh -e
+service ufw stop
+iptables-restore < /etc/iptables_rules.v4
+ip6tables-restore < /etc/iptables_rules.v6
+sysctl -p
+service apache2 stop
+service freeradius restart
+service stunnel4 restart
+systemctl restart ocserv.service
+systemctl restart hysteria-server.service
+ps x | grep 'udpvpn' | grep -v 'grep' || screen -dmS udpvpn /usr/bin/badvpn-udpgw --listen-addr 127.0.0.1:7300 --max-clients 10000 --max-connections-for-client 10 --client-socket-sndbuf 10000
+screen -dmS webinfo php -S 0.0.0.0:5623 -t /root/.web/
+bash /etc/.monitor openconnect
+exit 0' >> /etc/rc.local
+    sudo chmod +x /etc/rc.local
+    systemctl daemon-reload
+    systemctl enable hysteria-server.service
+    systemctl restart hysteria-server.service
+    sudo systemctl enable MediatekVpn
+    sudo systemctl start MediatekVpn.service
+
+	mkdir -m 777 /root/.web
+echo "Made with love by: MediatekVpn Developer... " >> /root/.web/index.php
+
+echo "tcp_port=1194
+udp_port=110
+socket_port=80
+squid_port=8080
+hysteria_port=5666
+tcp_ssl_port=443" >> /root/.ports
+
+  }&>/dev/null
+  clear
+}
+
+start_service () {
+clear
+{
+
+sudo crontab -l | { echo "* * * * * pgrep -x stunnel4 >/dev/null && echo 'GOOD' || /etc/init.d/stunnel4 restart 
+@daily certbot renew --quiet && systemctl restart ocserv
+* * * * * /bin/bash /etc/.ws >/dev/null 2>&1
+* * * * * /bin/bash /etc/.hysteria >/dev/null 2>&1
+* * * * * /bin/bash /etc/.monitor openconnect >/dev/null 2>&1"; } | crontab -
+sudo systemctl restart cron
+} 
+echo '+++++++++++++++++++++++++++++++++++'
+echo '*      OPENCONNECT  is ready!     *'
+echo '+++++++++++************++++++++++++'
+echo -e "[IP] : $server_ip\n[Openconnect TCP Port] : $PORT_TCP\n[Openconnect UDP Port] : $PORT_UDP\n[Ssl Port] : $PORT_SSL\n[Proxy Socks ] : 80\n[Hysteria Port ] : 5666\n[Proxy Squid 1] : 8080\n[Proxy Squid 2] : 3128\n"
+
+history -c;
+rm /usr/local/etc/.system
+echo "DB_HOST='$HOST'" >> ~/.db-base
+echo "DB_NAME='$DBNAME'" >> ~/.db-base
+echo "DB_USER='$USER'" >> ~/.db-base
+echo "DB_PASS='$PASS'" >> ~/.db-base
+echo 'Server will secure this server and reboot after 20 seconds'
+sleep 10
+reboot
+}
+
+server_ip=$(curl -s https://api.ipify.org)
+server_interface=$(ip route get 8.8.8.8 | awk '/dev/ {f=NR} f&&NR-1==f' RS=" ")
+
+install_sudo
+install_require  
+install_hysteria
+installBBR
+install_freeradius
+install_squid
+install_openconnect
+install_firewall_kvm
+install_stunnel
+install_rclocal
+start_service
