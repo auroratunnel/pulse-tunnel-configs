@@ -536,10 +536,24 @@ jobs:
             echo "::warning::WORKFLOW_SHARED_TOKEN missing in repo secrets — panel callback skipped"
             exit 0
           fi
+          # OpenVPN certificate automation: hand the box's PKI back with the
+          # registration so the panel can auto-build .ovpn bodies — flat
+          # ca.crt/server.crt/server.key, exactly the layout the installer
+          # unpacks, so the stored tar also works as a future install_pki.
+          # No PKI (or no SSH) = register without it; never block the callback.
+          PKI_B64=""
+          PKI_B64=$(px_ssh 'if [ -d /etc/openvpn/pulse-pki/pki ]; then d=$(mktemp -d); cp /etc/openvpn/pulse-pki/pki/ca.crt "$d/" 2>/dev/null; cp /etc/openvpn/pulse-pki/pki/issued/server.crt "$d/server.crt" 2>/dev/null; cp /etc/openvpn/pulse-pki/pki/private/server.key "$d/server.key" 2>/dev/null; if [ -f "$d/ca.crt" ] && [ -f "$d/server.crt" ] && [ -f "$d/server.key" ]; then tar -czf - -C "$d" ca.crt server.crt server.key | base64 -w0; fi; rm -rf "$d"; fi' 2>/dev/null || true)
+          if [ -n "$PKI_B64" ]; then
+            echo "captured box OpenVPN PKI (${#PKI_B64} b64 chars) — panel can build profiles for this box"
+          else
+            echo "no OpenVPN PKI on this box (or SSH unavailable) — registering without a certificate"
+          fi
+          CB_BODY=$(jq -n --arg ip "$VPS_IP" --arg pki "$PKI_B64" \
+            '{ip: $ip} + (if $pki != "" then {pki_b64: $pki} else {} end)')
           code=$(curl -sS -o /tmp/panel_cb.json -w '%{http_code}' -m 60 -X POST \
             -H "X-Lifecycle-Token: $LIFECYCLE_TOKEN" \
             -H 'Content-Type: application/json' \
-            -d "{\"ip\": \"$VPS_IP\"}" \
+            -d "$CB_BODY" \
             "https://pulse.13.48.137.65.nip.io/api/vps/register" || echo 000)
           echo "panel register callback -> HTTP $code"
           cat /tmp/panel_cb.json 2>/dev/null || true
