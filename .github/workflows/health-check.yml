@@ -98,9 +98,34 @@ jobs:
             # survivor (e.g. ssh alone with the stack dead) counts as down —
             # the per-port detail in the dashboard shows exactly what failed.
             if [ "$up_count" -ge 2 ]; then state=up; else state=down; fi
-            echo "  $ip -> $state ($up_count ports up, rtt ${rtt}ms)"
-            printf '{"ip":"%s","state":"%s","rtt_ms":%s,"ports":%s}\n' \
-              "$ip" "$state" "$rtt" "$ports_json" >> /tmp/results.ndjson
+
+            # ---- Per-VPS speed (Mbps) — the number the panel badge shows ----
+            # Pull the box's __speed asset (8 MB, provisioned by
+            # vps-speedfile.yml / pulse-install.sh, served by nginx over the
+            # already-open HTTP front doors 80 and 8080) and turn the
+            # transfer rate into Mbps — the box's real TX rate to an outside
+            # client. Only a 200 counts: a 404's tiny body would fake a
+            # blazing rate. A box without the asset yet reports 0 and the
+            # panel simply hides the value until the asset lands.
+            mbps=0
+            if [ "$state" = "up" ]; then
+              for hp in 80 8080; do
+                p_up=$(printf '%s' "$ports_json" | jq -r --arg p "$hp" '.[$p].up // false' 2>/dev/null || echo false)
+                [ "$p_up" = "true" ] || continue
+                out=$(timeout 25 curl -sS -o /dev/null -m 22 \
+                  -w '%{http_code} %{speed_download}' \
+                  "http://$ip:$hp/__speed" 2>/dev/null || true)
+                code=${out%% *}
+                bps=${out##* }
+                if [ "$code" = "200" ] || [ "$code" = "206" ]; then
+                  mbps=$(awk -v b="$bps" 'BEGIN{ printf "%.1f", (b*8)/1000000 }')
+                  break
+                fi
+              done
+            fi
+            echo "  $ip -> $state ($up_count ports up, rtt ${rtt}ms, ${mbps} Mbps)"
+            printf '{"ip":"%s","state":"%s","rtt_ms":%s,"mbps":%s,"ports":%s}\n' \
+              "$ip" "$state" "$rtt" "$mbps" "$ports_json" >> /tmp/results.ndjson
           done < <(jq -c '.targets[]' /tmp/targets.json)
 
       - name: Report results to the panel

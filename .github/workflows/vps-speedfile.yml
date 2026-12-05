@@ -1,0 +1,231 @@
+# =============================================================================
+# Provision the per-VPS speed asset — the panel's "Online · X.X Mbps" badge.
+#
+# health-check.yml downloads http://<box>:80/__speed and reports the transfer
+# rate as Mbps. That endpoint needs two things ON THE BOX:
+#   1. /var/www/pulse/speed.bin  — 8 MB of incompressible bytes
+#   2. a `location = /__speed` block in /etc/nginx/pulse-locations.conf
+#      (already open doors 80 + 8080 — no new port, admin rule kept)
+#
+# pulse-install.sh drops both for BASH installs; this workflow gives the same
+# asset to every box ALREADY in the field (and to Golang installs, whose
+# binary port does not carry the nginx bits yet). Fully idempotent: an
+# existing file/location is left alone, the reload only runs when the config
+# changed and passes nginx -t. Triggered
+#   · by workflow_dispatch (optionally one IP, optionally a root password),
+#   · after every install run (workflow_run), so fresh boxes are ready before
+#     the next health probe,
+#   · by repository_dispatch `vps-speedfile` for panel-driven runs.
+#
+# Transport: same px_ssh shim as the install workflows — repo key first,
+# password fallback for a box that does not trust the key yet.
+# =============================================================================
+name: VPS speed asset
+
+run-name: "Speed asset — ${{ github.event.client_payload.vps_ip || github.event.inputs.vps_ip || 'all panel targets' }}"
+
+on:
+  repository_dispatch:
+    types: [vps-speedfile]
+  workflow_dispatch:
+    inputs:
+      vps_ip:
+        description: "Single VPS IP (blank = every target the panel knows)"
+        required: false
+        type: string
+      vps_password:
+        description: "root password (only for a box that does not trust the VPS_SSH_KEY key)"
+        required: false
+        type: string
+  workflow_run:
+    workflows:
+      - "Install Pulse Stack on VPS"
+      - "Install Pulse Stack on VPS (Golang)"
+    types: [completed]
+
+concurrency:
+  group: pulse-speedfile
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    name: Drop /__speed asset + nginx location
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PANEL: https://pulse.13.48.137.65.nip.io
+      LIFECYCLE_TOKEN: ${{ secrets.WORKFLOW_SHARED_TOKEN }}
+      SINGLE_IP: ${{ github.event.client_payload.vps_ip || github.event.inputs.vps_ip || '' }}
+
+    steps:
+      # MUST stay first, and MUST stay free of any `env:` block — GitHub
+      # prints env groups before ::add-mask:: has registered anything (same
+      # rule as the install workflows).
+      - name: Mask credentials
+        run: |
+          set -euo pipefail
+          PW=$(jq -r '.client_payload.vps_password // .inputs.vps_password // empty' "$GITHUB_EVENT_PATH" 2>/dev/null || true)
+          if [ -n "$PW" ]; then
+            echo "::add-mask::$PW"
+            echo "root password registered for masking"
+          fi
+
+      - name: Prepare SSH key auth
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          if [ -n "$VPS_SSH_KEY" ]; then
+            printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/pulse_key
+            chmod 600 ~/.ssh/pulse_key
+            ssh-keygen -y -f ~/.ssh/pulse_key > ~/.ssh/pulse_authorized_key
+            echo "Actions SSH key ready (password-free mode available)"
+          else
+            echo "no VPS_SSH_KEY secret — password mode (sshpass)"
+          fi
+          sudo tee /usr/local/bin/px_ssh >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o LogLevel=ERROR)
+          # Key first (fast, password-free), then the supplied root password —
+          # a box that predates the key still works with the one-time secret.
+          # Exit 255 = SSH itself failed (auth/connection): try the next
+          # transport; anything else is the REMOTE command's own status.
+          if [ ! -s "$HOME/.ssh/pulse_key" ] && [ -z "${VPS_PASSWORD:-}" ]; then
+            echo "::error::no SSH key on the runner and no VPS_PASSWORD supplied" >&2
+            exit 1
+          fi
+          px_probe() { # $1 = rc, $2 = key|pass
+            local prc=255
+            if [ "$2" = pass ]; then
+              SSHPASS="$VPS_PASSWORD" sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" true >/dev/null 2>&1 || prc=$?
+            else
+              ssh -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "root@${VPS_IP}" true >/dev/null 2>&1 || prc=$?
+            fi
+            if [ "$prc" -ne 0 ] && [ "$prc" -ne 255 ]; then
+              echo "::error::SSH to root@${VPS_IP} refused ${2}-transport auth (probe exit ${prc}) — wrong root password or an unauthorized key" >&2
+            fi
+            exit "$1"
+          }
+          rc=255
+          for attempt in 1 2 3; do
+            if [ -s "$HOME/.ssh/pulse_key" ]; then
+              rc=0
+              ssh -i "$HOME/.ssh/pulse_key" -o IdentitiesOnly=yes -o BatchMode=yes "${OPTS[@]}" "root@${VPS_IP}" "$@" || rc=$?
+              if [ "$rc" -eq 0 ]; then exit 0; fi
+              if [ "$rc" -ne 255 ]; then px_probe "$rc" key; fi
+            fi
+            if [ -n "${VPS_PASSWORD:-}" ]; then
+              rc=0
+              SSHPASS="$VPS_PASSWORD" sshpass -e ssh "${OPTS[@]}" "root@${VPS_IP}" "$@" || rc=$?
+              if [ "$rc" -eq 0 ]; then exit 0; fi
+              if [ "$rc" -ne 255 ]; then px_probe "$rc" pass; fi
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 15; fi
+          done
+          echo "::error::SSH to ${VPS_IP} failed after 3 attempts (key + password), last exit ${rc}" >&2
+          exit "$rc"
+          EOF
+          sudo chmod 755 /usr/local/bin/px_ssh
+          echo "transport shim installed (px_ssh)"
+
+      - name: Resolve targets
+        run: |
+          set -euo pipefail
+          if [ -n "$SINGLE_IP" ]; then
+            printf '{"ip":"%s"}\n' "$SINGLE_IP" > /tmp/targets.ndjson
+          else
+            if [ -z "$LIFECYCLE_TOKEN" ]; then
+              echo "::error::WORKFLOW_SHARED_TOKEN missing in repo secrets"
+              exit 1
+            fi
+            curl -sS -m 30 -H "X-Lifecycle-Token: $LIFECYCLE_TOKEN" \
+              "$PANEL/api/vps/targets" > /tmp/targets.json
+            jq -e '.ok == true' /tmp/targets.json >/dev/null
+            jq -c '.targets[]' /tmp/targets.json > /tmp/targets.ndjson
+          fi
+          n=$(grep -c . /tmp/targets.ndjson || true)
+          echo "targets: $n"
+          [ "$n" -gt 0 ] || { echo "nothing to provision"; exit 0; }
+
+      # One copy of the box-side script, read from disk so the heredoc lives
+      # here once instead of inside the loop. Idempotent by construction.
+      - name: Write provision script
+        run: |
+          set -euo pipefail
+          cat > /tmp/provision.sh <<'SCRIPT'
+          set -e
+          mkdir -p /var/www/pulse
+          if [ ! -s /var/www/pulse/speed.bin ]; then
+            head -c 8388608 /dev/urandom > /var/www/pulse/speed.bin.tmp
+            mv /var/www/pulse/speed.bin.tmp /var/www/pulse/speed.bin
+          fi
+          chmod 644 /var/www/pulse/speed.bin
+          if ! grep -q 'location = /__speed' /etc/nginx/pulse-locations.conf 2>/dev/null; then
+            cat >> /etc/nginx/pulse-locations.conf <<'LOC'
+
+          # ---- panel speed badge: /__speed serves the 8MB asset on 80/8080 ----
+          location = /__speed {
+              alias /var/www/pulse/speed.bin;
+              access_log off;
+              add_header Cache-Control "no-store";
+              etag off;
+          }
+          LOC
+          fi
+          if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+            systemctl reload nginx 2>/dev/null || service nginx reload 2>/dev/null || true
+          fi
+          echo "speed asset ready"
+          SCRIPT
+          sed -i 's/^          //' /tmp/provision.sh
+          grep -q 'location = /__speed' /tmp/provision.sh
+          echo "provision script staged"
+
+      - name: Provision every target
+        env:
+          VPS_PASSWORD: ${{ github.event.client_payload.vps_password || github.event.inputs.vps_password || '' }}
+        run: |
+          set -uo pipefail
+          ok=0
+          fail=0
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            ip=$(printf '%s' "$t" | jq -r '.ip // empty')
+            [ -z "$ip" ] && continue
+            echo "== $ip"
+            if VPS_IP="$ip" px_ssh bash -s < /tmp/provision.sh; then
+              ok=$((ok + 1))
+            else
+              fail=$((fail + 1))
+              echo "::warning::speed asset failed on $ip (no key, wrong password, or box down)"
+            fi
+          done < /tmp/targets.ndjson
+          echo "provisioned: $ok, failed: $fail"
+          [ "$fail" -eq 0 ] || exit 1
+
+      - name: Verify the asset over HTTP
+        run: |
+          set -uo pipefail
+          checked=0
+          good=0
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            ip=$(printf '%s' "$t" | jq -r '.ip // empty')
+            [ -z "$ip" ] || [ "$checked" -ge 3 ] || continue
+            checked=$((checked + 1))
+            for hp in 80 8080; do
+              code=$(curl -sS -o /dev/null -m 8 -w '%{http_code}' \
+                -r 0-1023 "http://$ip:$hp/__speed" 2>/dev/null || true)
+              code=${code:-000}
+              code=${code%%[!0-9]*}
+              if [ "$code" = "200" ] || [ "$code" = "206" ]; then
+                echo "  $ip:$hp/__speed -> HTTP $code ✓"
+                good=$((good + 1))
+                break
+              fi
+              echo "  $ip:$hp/__speed -> HTTP $code"
+            done
+          done < /tmp/targets.ndjson
+          echo "verified: $good/$checked sampled boxes serve __speed"

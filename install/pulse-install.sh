@@ -419,6 +419,14 @@ server {
 }
 NGINX
 
+# Speed-badge asset: 8 MB of incompressible bytes served at /__speed (see
+# pulse-locations.conf below). The panel's health probe times this download
+# to show a real Mbps figure per VPS. Recreated only when missing so a
+# re-run never disturbs a live measurement.
+mkdir -p /var/www/pulse
+[ -s /var/www/pulse/speed.bin ] || head -c 8388608 /dev/urandom > /var/www/pulse/speed.bin
+chmod 644 /var/www/pulse/speed.bin
+
 cat > /etc/nginx/pulse-locations.conf <<'LOC'
 # ---- VLESS over WebSocket ----
 location = /fnfgcp {
@@ -506,6 +514,15 @@ location /trojan/ {
 location /ss/ {
     grpc_pass grpc://127.0.0.1:10014;
     grpc_set_header X-Real-IP $remote_addr;
+}
+# ---- panel speed badge: /__speed serves the 8 MB asset on 80 and 8080 ----
+# health-check.yml times a download of this file and reports the box's TX
+# rate as Mbps; exact-match beats the default location below.
+location = /__speed {
+    alias /var/www/pulse/speed.bin;
+    access_log off;
+    add_header Cache-Control "no-store";
+    etag off;
 }
 # ---- default ----
 location / {
